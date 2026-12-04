@@ -1,0 +1,2 @@
+// Never appears in default priority. PUBLIC-synthetic replay only, no entitlement to live tools.
+export const workspaceRoutes=['planner','technical-review','worker'].map(role=>({id:'r1-fixture-'+role,role,driver:'workspace-fixture',model:role+'-fixture',classification:'synthetic',destination:'offline',costRevision:2,maxJPY:0,qualified:true,priority:100,capabilities:['node-workspace-v1:'+role]}));

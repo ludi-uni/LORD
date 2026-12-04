@@ -1,0 +1,5 @@
+{
+ "gitleaks":{"version":"8.30.1","url":"https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip","sha256":"d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e"},
+ "osv-scanner":{"version":"2.7.1","url":"https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_windows_amd64.exe","sha256":"7121dcf420aefbbf89a7f0050c4d3094e079ff93afd334dfc96f16b02ec85800"},
+ "trivy":{"version":"0.76.2","url":"https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_windows-64bit.zip","sha256":"691f737a7e5566a673c3a74dab9160552ec32101e953b659e5c77443d16dddb6"}
+}

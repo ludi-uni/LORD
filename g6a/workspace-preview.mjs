@@ -1,0 +1,2 @@
+// R1 synthetic-only preview. No production mode, repository input or live adapter selector.
+import {randomBytes} from 'node:crypto';import {serve} from '@hono/node-server';import {examples} from './workspace-examples.mjs';import {appFor} from './server.mjs';const {api}=examples(),port=4798,origin='http://localhost:'+port,code=randomBytes(16).toString('hex');serve({hostname:'127.0.0.1',port,fetch:appFor(origin,code,api).fetch},()=>console.log(origin+' '+code));

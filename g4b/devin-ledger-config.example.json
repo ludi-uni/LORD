@@ -1,0 +1,38 @@
+{
+  "read_config_from": {
+    "agents_standard": false,
+    "cursor": false,
+    "windsurf": false,
+    "claude": false,
+    "copilot": false,
+    "codex": false,
+    "kiro": false,
+    "opencode": false,
+    "zed": false,
+    "cloud": false
+  },
+  "subagents_enabled": false,
+  "permission_mode": "auto",
+  "permissions": {
+    "deny": [
+      "read",
+      "edit",
+      "grep",
+      "glob",
+      "exec",
+      "Read(/**)",
+      "Write(/**)",
+      "Fetch(https://*/*)",
+      "Fetch(http://*/*)",
+      "mcp__*"
+    ]
+  },
+  "version": 1,
+  "devin": {
+    "org_id": "<your-organization-id>"
+  },
+  "shell": {
+    "setup_complete": false
+  },
+  "theme_mode": "dark"
+}

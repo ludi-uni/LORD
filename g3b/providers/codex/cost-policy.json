@@ -1,0 +1,14 @@
+{
+  "revision": 2,
+  "provider": "codex",
+  "auth": "chatgpt-pro-personal",
+  "allowedFunding": ["included-plan", "unexpired-promotional-credits"],
+  "maxAdditionalSpendJPY": 0,
+  "paidCreditConsumption": false,
+  "purchase": false,
+  "automaticReload": false,
+  "apiFallback": false,
+  "onGrantExpiry": "plan-only-or-stop",
+  "onUnknownFunding": "stop",
+  "liveRouteEnabled": false
+}

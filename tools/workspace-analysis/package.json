@@ -1,0 +1,1 @@
+{"name":"lord-workspace-analysis","version":"1.0.0","private":true,"type":"module","dependencies":{"acorn":"8.19.0","acorn-walk":"8.3.5","oxlint":"1.95.0","prettier":"3.10.1"}}

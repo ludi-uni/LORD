@@ -1,0 +1,6 @@
+import {Core} from './core.mjs';import path from 'node:path';import {fileURLToPath} from 'node:url';
+// Windows local named pipe: OS releases the single-controller lease on exit/crash.
+import net from 'node:net';import {hash} from './policy.mjs';
+if(process.platform!=='win32')throw Error('Windows fixture CLI only');
+const guard=net.createServer(s=>s.destroy());await new Promise((ok,no)=>guard.once('error',no).listen('\\\\.\\pipe\\lord-g2-'+hash(fileURLToPath(import.meta.url).toLowerCase()).slice(0,24),ok));
+const [op,id]=process.argv.slice(2);const c=new Core(path.join(path.dirname(fileURLToPath(import.meta.url)),'.local'));try{switch(op){case 'create':c.create(id);break;case 'approve':c.approve(id);/* explicit approval starts fixed workflow */ case 'run':{let state=c.run(id);if(state==='waiting'){let {waitUntil,due}=c.q('SELECT waitUntil,due FROM jobs WHERE id=?',id);await new Promise(ok=>setTimeout(ok,Math.max(0,Math.min(waitUntil,due)-Date.now()+1)));state=c.run(id)}console.log(state);break}case 'inbox':for(const {id} of c.db.prepare("SELECT id FROM jobs WHERE state='delivered'").all())c.run(id);console.table(c.inbox());break;default:throw Error('create|approve|run ID; inbox')}}finally{c.db.close();guard.close()}

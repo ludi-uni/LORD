@@ -1,0 +1,2 @@
+// Isolated disposable fixture for visual acceptance, never the live store.
+import {serve} from '@hono/node-server';import {randomBytes} from 'node:crypto';import {appFor} from './server.mjs';import {service} from './core-api.mjs';const c=service({mode:'DEMO'}),code=randomBytes(16).toString('hex');serve({hostname:'127.0.0.1',port:4790,fetch:appFor('http://localhost:4790',code,c).fetch},()=>console.log(code));

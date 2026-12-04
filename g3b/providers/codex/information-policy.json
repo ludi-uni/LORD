@@ -1,0 +1,23 @@
+{
+  "revision": 1,
+  "route": "official-codex-personal-L1",
+  "scope": "one-private-run-synthetic-csv",
+  "cliSHA256": "",
+  "work": "<qualification-workspace>",
+  "home": "<qualification-codex-home>",
+  "TASK_DATA": "fixed initial or VALUE repair only",
+  "RUNTIME_METADATA": [
+    "work and home paths and associated local username",
+    "OS, CLI, runtime, versions, time and locale",
+    "official execution, thread, session and attempt identifiers"
+  ],
+  "PROVIDER_CONTEXT": "only standard official system instructions and required built-in definitions",
+  "PROJECT_PRIVATE": "deny",
+  "PERSONAL_CONTEXT": "deny except path username as explicitly allowed metadata",
+  "SECRET": "deny in model input and output; official client authentication to official service only",
+  "UNKNOWN": "deny",
+  "attemptLimit": 2,
+  "deadlineMs": 300000,
+  "outputBytes": 131072,
+  "fundingPolicyRevision": 2
+}

@@ -1,0 +1,5 @@
+// Pure responses for the offline software-development template. Never calls a provider.
+export const base={classification:'synthetic',destination:'offline',maxJPY:0,costRevision:2};
+export const hierarchyRoutes=['planner','technical-review','worker'].flatMap(role=>['a','b'].map(v=>({...base,role,id:`hierarchy-${role}-${v}`,driver:'hierarchy-fixture',model:`${role}-fixture-${v}`,priority:100,qualified:true,capabilities:['software-'+role]})));
+import {profile} from './software-profiles.mjs';
+export function respond(role,pack,files){const p=profile(pack.contractId??'ranges');switch(role){case 'planner':return {template:'software',tasks:pack.tasks,review:pack.event==='review'?'pass':null};case 'technical-review':return {instruction:pack.task,brief:p.brief,acceptance:pack.task.acceptance};case 'worker':if(pack.task.purpose!==p.purpose||pack.brief!==p.brief)throw Error('unknown fixture instruction');return pack.fixtureRejection?{...files,'convert.mjs':'export function convert(){return null}'}:files;default:throw Error('unknown role')}}

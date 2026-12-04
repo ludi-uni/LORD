@@ -1,0 +1,41 @@
+{
+  "revision": "G5-B.5",
+  "evidence": "Historical synthetic qualification summary",
+  "routes": {
+    "codex": [
+      "gpt-6.2-sol",
+      "LIVE_QUALIFIED (E.1 fixed synthetic; B.2 ledger build L2; B.5 ledger plan provisional L1 only)",
+      "通常運用・統合・自由設計は未資格"
+    ],
+    "claude": [
+      "claude-opus-5-5",
+      "BLOCKED",
+      "追加利用の遮断未確認"
+    ],
+    "agy": [
+      "gemini-4-hydrogen-high",
+      "BLOCKED",
+      "E.3 unknown、外部終端未確認"
+    ],
+    "gemini": [
+      null,
+      "BLOCKED",
+      "旧CLIの利用条件未確認"
+    ],
+    "devin": [
+      "swe-2-1",
+      "LIVE_QUALIFIED (B.5 public ledger L3 only)",
+      "Trusted Local・公開合成ledgerの候補生成に限定。通常実行、CLOSED、実三層統合は未資格"
+    ],
+    "logfare": [
+      "deepseek-v4.1-flash",
+      "BLOCKED",
+      "503後のunknown、OSS限定"
+    ],
+    "qoder": [
+      "Qwen3.8-Flash",
+      "BLOCKED",
+      "費用条件未確認、OSS限定"
+    ]
+  }
+}

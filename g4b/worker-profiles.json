@@ -1,0 +1,5 @@
+{
+ "devin":{"kind":"local-cli","binary":"devin","model":null,"role":"worker","audience":"closed-candidate","priority":1,"destination":"devin-local","scope":"SWE-2 entitlement unverified; no cloud, Adaptive, Fusion or handoff","funding":"included-only","maxJPY":0,"enabled":false,"qualification":["IMPLEMENTED","OFFLINE_VERIFIED","BLOCKED"]},
+ "logfare":{"kind":"official-api","model":null,"role":"worker","audience":"public-approved","priority":1,"destination":"https://logfare.ai/v1/chat/completions","scope":"Standard only, no tools, no consent change, no redirects/retries","funding":"approved-free-only","maxJPY":0,"enabled":false,"qualification":["IMPLEMENTED","OFFLINE_VERIFIED","BLOCKED"]},
+ "qoder":{"kind":"local-cli","binary":"qodercli","model":null,"role":"worker","audience":"public-approved","priority":2,"destination":"qoder-native","scope":"only after confirmed primary quota exhaustion; no custom provider","funding":"approved-unlimited-only","maxJPY":0,"enabled":false,"qualification":["IMPLEMENTED","OFFLINE_VERIFIED","BLOCKED"]}
+}

@@ -1,0 +1,5 @@
+[
+ {"id":"codex-replay","driver":"codex","model":"g3d-recorded","role":"worker","destination":"offline","classification":"synthetic","costRevision":2,"maxJPY":0,"priority":1,"qualified":true,"capabilities":["ranges-v1"]},
+ {"id":"fixture","driver":"fixture","model":"fixture-v1","role":"worker","destination":"offline","classification":"synthetic","costRevision":2,"maxJPY":0,"priority":2,"qualified":true,"capabilities":["ranges-v1"]},
+ {"id":"codex-native","driver":"codex","model":"g3d-native-default","role":"worker","destination":"official-codex-personal-L1","classification":"synthetic","costRevision":2,"maxJPY":0,"priority":1,"qualified":false,"capabilities":["ranges-v1"]}
+]

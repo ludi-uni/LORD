@@ -1,0 +1,1 @@
+{"type":"object","properties":{"convert.mjs":{"type":"string"},"convert.test.mjs":{"type":"string"}},"required":["convert.mjs","convert.test.mjs"],"additionalProperties":false}

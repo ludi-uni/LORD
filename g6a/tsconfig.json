@@ -1,0 +1,1 @@
+{"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"bundler","jsx":"react-jsx","strict":true,"noEmit":true,"types":["vite/client"],"allowJs":true},"include":["boundary.tsx","request-ui/*.jsx","request-ui/*.mjs"]}

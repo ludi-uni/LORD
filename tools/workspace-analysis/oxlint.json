@@ -1,0 +1,1 @@
+{"categories":{"correctness":"off"},"plugins":[],"rules":{"no-debugger":"deny","no-dupe-keys":"deny","no-duplicate-case":"deny","no-unsafe-finally":"deny"}}

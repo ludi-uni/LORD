@@ -1,0 +1,1387 @@
+import {assignmentChanged} from './route-assignment.mjs';
+import {isNormalPreset,normalProjectPolicyReady} from './normal-project-policy.mjs';
+import {enableNormalDevinWorkspace,normalDevinWorkspaceStatus,disableNormalDevinWorkspace} from './normal-devin-workspace.mjs';
+import {task as oldTask,folderName as oldFolder,fileName as oldFile,marker as oldMarker,stageAccess as oldAccess,limits as oldLimits,assertQualificationSpec as assertOldSpec} from './one-run-contract.mjs';
+import {checkWorkerDirectory} from './swe2-worker-directory.mjs';
+import {trustedProjectFiles,TrustedProjectFileError} from './trusted-project-files.mjs';
+import {inspectGeneratedCargoTarget,deleteGeneratedCargoTarget,GeneratedCargoTargetError} from './generated-cargo-target.mjs';
+import {inspectTempIgnoreRule,appendTempIgnoreRule} from './temp-ignore-rule.mjs';
+import {captureCleanupManifest,compareCleanupManifests,inspectCleanupGit,CleanupGitError} from './cleanup-git.mjs';
+import {workspaceStage,workspaceOperationLabels,WorkspaceStageError,canInspectWorkspace} from './trusted-workspace-stage.mjs';
+import {projectFolders,ProjectFolderError} from './project-folders.mjs';
+import {createHash,randomUUID} from 'node:crypto';
+import {mkdtempSync,readdirSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join,isAbsolute} from 'node:path';
+import {revokeStageRun,revokedReason} from './stage-run-revocation.mjs';
+import {assertQualificationSpec,task as qualificationTask,folderName as qualificationFolder,fileName as qualificationFile,marker as qualificationMarker,limits as qualificationLimits,stageAccess as qualificationAccess} from './swe2-contract.mjs';
+import {isEligible,bindingForArmed,consumeOneRunGrant,checkOneRunGrant} from './planner-fix-qualification.mjs';
+import {GOAL_MAX_ITERATIONS,GOAL_DEFAULT_MODEL_CALLS,GOAL_CALL_OPTIONS,fileManagementActions,goalPlanPrompt,goalPlanCorrectionPrompt,goalReviewPrompt,goalReviewCorrectionPrompt,parseGoalPlan,parseGoalReview,nextGoalDecision,GoalLoopError} from './goal-loop.mjs';
+
+const maxParallelProjects=10;
+const standardRoles=['planner','worker','reviewer'];
+const splitRoles=['planner','instructor','worker','reviewer'];
+const orderFor=r=>Object.hasOwn(r??{},'instructor')?splitRoles:standardRoles;
+const validRoles=r=>exact(r,orderFor(r));
+function sameMapping(a,b){
+  if(a==null||b==null)return a===b;
+  return exact(a,Object.keys(b))&&Object.keys(b).every(k=>a[k]===b[k]);
+}
+const classifications=['oss','closed'];
+const hash=text=>createHash('sha256').update(text).digest('hex');
+const meta=({id,label,kind,destination,billing,version})=>({connection:id,label,kind,destination,billing,version});
+const match=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+const requireValue=(ok,msg,status=409,details)=>{if(!ok)throw new OrchestrationError(msg,status,details);};
+export class OrchestrationError extends Error {
+  constructor(message,status=409,details){super(message);this.status=status;if(details)this.details=details;}
+}
+export function registerOrchestrationApi(app,service){
+  const root='/api/orchestration';
+  function route(method,path,handler){
+    app[method](root+path,async c=>{
+      let body;
+      if(method==='post'){try{body=await c.req.json();}catch{return c.json({error:'JSONの入力を確認してください。'},400);}}
+      try{return c.json(await handler(c,body));}
+      catch(error){return c.json({error:error instanceof TrustedProjectFileError||error instanceof ProjectFolderError||error instanceof OrchestrationError?error.message:'操作を完了できませんでした。最新の状態を確認してください。',...(error instanceof OrchestrationError&&error.details?error.details:{})},(error instanceof ProjectFolderError||error instanceof TrustedProjectFileError)?400:error instanceof OrchestrationError?error.status:500);}
+    });
+  }
+  route('get','',()=>service.catalog());
+  route('get','/parallel',()=>service.parallelStatus());
+  route('post','/parallel',(_,body)=>{
+    if(!exact(body,['limit'])||!Number.isInteger(body.limit)||body.limit<1||body.limit>maxParallelProjects)
+      throw new OrchestrationError(`同時実行数は1〜${maxParallelProjects}を選んでください。`,400);
+    return service.setParallelLimit(body.limit);
+  });
+  route('get','/folders',c=>service.listFolders(c.req.query('path')??''));
+  route('get','/projects/:id/cleanup-options',c=>service.cleanupOptions(c.req.param('id')));
+  route('post','/connections',(_,body)=>service.registerConnection(body));
+  route('post','/projects',(_,body)=>service.registerProject(body));
+  route('post','/projects/:id/folder',(c,b)=>service.setFolder(c.req.param('id'),b));
+  route('post','/projects/:id/access-defaults',(c,b)=>service.setAccessDefaults(c.req.param('id'),b));
+  route('post','/projects/:id/routing',(c,b)=>service.setRouting(c.req.param('id'),b));
+  route('post','/projects/:id/normal-permission',(c,b)=>service.setNormalPermission(c.req.param('id'),b));
+  route('post','/projects/:id/models',(c,b)=>service.setModels(c.req.param('id'),b));
+  route('get','/runs',c=>service.listPage({offset:Number(c.req.query('offset')??0),query:''}));
+  route('post','/runs/search',(_,body)=>service.listPage(body));
+  route('get','/projects/:id/runs',c=>service.list(c.req.param('id')));
+  route('post','/projects/:id/runs',(c,b)=>service.prepare(c.req.param('id'),b));
+  route('get','/runs/:id',c=>service.view(c.req.param('id')));
+  route('post','/runs/:id/approve',(c,b)=>service.approve(c.req.param('id'),b));
+  route('post','/runs/:id/restore',(c,b)=>service.restoreFile(c.req.param('id'),b));
+  route('post','/runs/:id/revoke',(c,b)=>service.revoke(c.req.param('id'),b));
+}
+function uniqueList(a,valid){return Array.isArray(a)&&a.length<=64&&new Set(a).size===a.length&&a.every(valid);}
+function exact(value,keys){return value&&typeof value==='object'&&!Array.isArray(value)&&match(Object.keys(value).sort(),[...keys].sort());}
+const labels={planner:'計画',instructor:'実装指示',worker:'実装案・成果物の作成',reviewer:'独立レビュー'};
+function migrateParallelSettings(db){
+  const schema=max=>`CREATE TABLE orch_parallel_settings(singleton INTEGER PRIMARY KEY CHECK(singleton=1), limit_count INTEGER NOT NULL CHECK(limit_count BETWEEN 1 AND ${max}))`;
+  const existing=db.prepare("SELECT sql FROM sqlite_schema WHERE name='orch_parallel_settings'").get();
+  if(existing?.sql===schema(maxParallelProjects))return;
+  let limit=1;
+  if(existing){
+    if(existing.sql!==schema(4))throw Error('並列設定の保存形式を確認できません。');
+    limit=db.prepare('SELECT limit_count FROM orch_parallel_settings WHERE singleton=1').get()?.limit_count??1;
+    db.exec('DROP TABLE orch_parallel_settings');
+  }
+  db.exec(schema(maxParallelProjects));
+  db.prepare('INSERT INTO orch_parallel_settings(singleton,limit_count) VALUES(1,?)').run(limit);
+}
+function normalizedFileActions(value,stageAccess,enabled){
+  requireValue(exact(value,['planner','worker']),'計画・実装ごとの整理操作を指定してください。',400);
+  return Object.fromEntries(['planner','worker'].map(role=>{
+    const actions=value[role];
+    requireValue(Array.isArray(actions)&&actions.length<=4&&new Set(actions).size===actions.length&&actions.every(x=>fileManagementActions.includes(x)),'整理操作の指定が不正です。',400);
+    requireValue(!actions.length||(enabled&&stageAccess?.[role]==='edit'),'整理操作には通常実行と該当工程の書き込み許可が必要です。',403);
+    return [role,fileManagementActions.filter(x=>actions.includes(x))];
+  }));
+}
+const cleanupCargoTarget='ui-bakeoff/target';
+function cleanupSelectionShape(value){
+  return (exact(value,['receipts','cargoTargets'])||exact(value,['receipts','cargoTargets','ignoreTemp'])&&typeof value.ignoreTemp==='boolean')&&uniqueList(value.receipts,x=>typeof x==='string'&&/^[0-9a-f-]{36}$/i.test(x))&&
+    uniqueList(value.cargoTargets,x=>x===cleanupCargoTarget);
+}
+function grantedGoalOperations(spec){
+    const goalOperationNames=new Map(Object.entries(workspaceOperationLabels).map(([action,label])=>[label,action]));
+    // The planner may save its own plan, but that grant cannot authorize the
+    // implementation work described by a goal. Goal capabilities therefore
+    // come from the implementer and independent reviewer scopes only.
+    const operations=new Set(spec.routes.filter(route=>route.role!=='planner').flatMap(route=>(route.permission?.operations??[]).map(operation=>goalOperationNames.get(operation)).filter(Boolean)));
+    const worker=spec.routes.find(route=>route.role==='worker');
+    if(worker&&canInspectWorkspace('worker',spec.stageAccess?.worker,worker.permission?.operations))operations.add('inspect');
+    if(spec.cleanupSelection){
+      operations.add('cleanup-status');
+      if(spec.cleanupSelection.receipts.length || spec.cleanupSelection.cargoTargets.length)operations.delete('delete');
+      if(spec.cleanupSelection.ignoreTemp)operations.add('ignore-temp');
+      if(spec.cleanupSelection.receipts.length)operations.add('purge-trash');
+      if(spec.cleanupSelection.cargoTargets.length)operations.add('clean-cargo');
+    }
+    return [...operations];
+}
+export function migrateOrchestration(c){
+  c.tx(()=>{
+    c.db.exec(`CREATE TABLE IF NOT EXISTS orch_connections(id TEXT PRIMARY KEY, classes TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS orch_projects(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS orch_runs(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES orch_projects(id), contract TEXT NOT NULL, created INTEGER NOT NULL, reason TEXT);
+    CREATE INDEX IF NOT EXISTS orch_runs_project ON orch_runs(project,created);
+    CREATE TABLE IF NOT EXISTS orch_stages(run TEXT NOT NULL REFERENCES orch_runs(id), role TEXT NOT NULL, attempt TEXT NOT NULL UNIQUE, output TEXT, PRIMARY KEY(run,role));
+    CREATE TABLE IF NOT EXISTS orch_goal_iterations(run TEXT NOT NULL REFERENCES orch_runs(id), iteration INTEGER NOT NULL CHECK(iteration>=1), role TEXT NOT NULL CHECK(role IN ('instructor','worker','reviewer')), attempt TEXT NOT NULL UNIQUE, output TEXT, PRIMARY KEY(run,iteration,role));
+    CREATE TABLE IF NOT EXISTS orch_goal_runs(run TEXT PRIMARY KEY REFERENCES orch_runs(id), criteria TEXT NOT NULL, capabilities TEXT NOT NULL, iteration INTEGER NOT NULL DEFAULT 0 CHECK(iteration>=0), calls INTEGER NOT NULL DEFAULT 0 CHECK(calls>=0), stalled INTEGER NOT NULL DEFAULT 0 CHECK(stalled BETWEEN 0 AND 3), causes TEXT NOT NULL DEFAULT '[]', review TEXT, state TEXT NOT NULL CHECK(state IN ('planning','working','completed','held')));`);
+    c.db.exec(`CREATE TABLE IF NOT EXISTS orch_normal_lanes(a TEXT PRIMARY KEY, run TEXT NOT NULL UNIQUE REFERENCES orch_runs(id), project TEXT NOT NULL REFERENCES orch_projects(id));
+    CREATE TABLE IF NOT EXISTS orch_cleanup_baselines(run TEXT PRIMARY KEY REFERENCES orch_runs(id), manifest TEXT NOT NULL, frozen TEXT NOT NULL, captured INTEGER NOT NULL);`);
+    migrateParallelSettings(c.db);
+    c.db.exec(`CREATE TRIGGER IF NOT EXISTS orch_expire_execution_lease AFTER UPDATE OF state,approval ON jobs
+      WHEN OLD.state='running' AND (NEW.state<>'running' OR NEW.approval IS NULL)
+        AND EXISTS(SELECT 1 FROM orch_runs r WHERE r.id=NEW.id AND json_extract(r.contract,'$.executionLeaseMs')=86400000)
+      BEGIN
+        UPDATE jobs SET due=min(due,CAST(unixepoch('subsec')*1000 AS INTEGER)) WHERE id=NEW.id;
+      END`);
+  });
+}
+export function projectOrchestration(c,connections,folders=projectFolders(process.env.LORD_PROJECTS_ROOT??(process.platform==='win32'?'D:/Develop':null)),workerDirectory=checkWorkerDirectory,normalWorkspaces={enable:enableNormalDevinWorkspace,status:normalDevinWorkspaceStatus,disable:disableNormalDevinWorkspace}){
+  const all=(sql,...args)=>c.db.prepare(sql).all(...args);
+  const prepared=()=>!!c.q("select 1 from sqlite_schema where type='table' and name='orch_stages'");
+  const writable=()=>requireValue(prepared(),'プロジェクト登録用DBを管理者が初期化してください。',503);
+  const parallelLimit=()=>c.q('select limit_count from orch_parallel_settings where singleton=1')?.limit_count??1;
+  const laneRows=()=>all(`select l.a,l.run,l.project,j.state from orch_normal_lanes l join jobs j on j.id=l.run`);
+  const normalSpec=spec=>!!spec.normalPermissionId;
+  const runStops=new Map();
+  function goalObservations(id,iteration){
+    const row=iteration===0
+      ?c.q("select a.proof from orch_stages s join attempts a on a.a=s.attempt where s.run=? and s.role='reviewer'",id)
+      :c.q("select a.proof from orch_goal_iterations s join attempts a on a.a=s.attempt where s.run=? and s.iteration=? and s.role='reviewer'",id,iteration);
+    const latest=new Map(),lists=new Map(),cleanup=new Map();
+    for(const op of JSON.parse(row?.proof??'{}').fileOperations??[]){
+      if(op.action==='read')latest.set(op.path,op);
+      if(op.action==='list')lists.delete(op.path);
+      if(op.action==='list-complete')lists.set(op.path,{path:op.path,digest:op.digest});
+      if(op.action==='cleanup-status'){if(op.complete)cleanup.set(op.path,{path:op.path,digest:op.digest});else cleanup.delete(op.path);}
+    }
+    return {observedReads:[...latest.values()].filter(op=>op.complete===true).map(({path,digest})=>({path,digest})),observedLists:[...lists.values()],observedCleanup:[...cleanup.values()]};
+  }
+  function goalWorkerEvidence(id,iteration){
+    const record=iteration===0
+      ?c.q("select s.output,a.proof from orch_stages s join attempts a on a.a=s.attempt where s.run=? and s.role='worker'",id)
+      :c.q("select s.output,a.proof from orch_goal_iterations s join attempts a on a.a=s.attempt where s.run=? and s.iteration=? and s.role='worker'",id,iteration);
+    if(!record?.output||JSON.parse(record.proof??'{}').partialHandoff)return undefined;
+    return {role:'worker',digest:hash(record.output)};
+  }
+  function recheckReviewerCriteria(output,plan,observed,workerOutput){
+    let raw;
+    try{raw=JSON.parse(output);}catch{return null;}
+    if(!raw||typeof raw!=='object'||Array.isArray(raw)||raw.action!=='goal-review'||!Array.isArray(raw.criteria)||raw.criteria.length!==plan.length)return null;
+    const mapped=new Map(plan.map(item=>[item.id,item]));
+    const seen=new Set();
+    for(const item of raw.criteria){
+      if(!item||!mapped.has(item.id)||seen.has(item.id))return null;
+      seen.add(item.id);
+    }
+    const verdicts=[];let rejected;
+    for(const item of raw.criteria){
+      try{
+        const checked=parseGoalReview(JSON.stringify({action:'goal-review',criteria:[item]}),{criteria:[mapped.get(item.id)],...observed,workerOutput});
+        verdicts.push(checked.criteria[0]);
+      }catch(error){
+        if(!(error instanceof GoalLoopError))throw error;
+        rejected??={id:item.id,message:error.message};
+        verdicts.push({id:item.id,status:'unverifiable',evidence:[],cause:error.message});
+      }
+    }
+    return rejected?{criteria:verdicts,rejected}:{criteria:verdicts};
+  }
+  function parallelStatus(){
+    writable();const lanes=laneRows(),limit=parallelLimit();
+    return {limit,used:lanes.length,active:lanes.filter(x=>x.state==='running').length,held:lanes.filter(x=>x.state==='held').length,available:Math.max(0,limit-lanes.length)};
+  }
+  function setParallelLimit(limit){
+    writable();requireValue(Number.isInteger(limit)&&limit>=1&&limit<=maxParallelProjects,`並列数は1から${maxParallelProjects}で指定してください。`,400);
+    return c.tx(()=>{
+      const current=parallelStatus();requireValue(limit>=current.used,'使用中または確認待ちの実行数より小さくはできません。');
+      requireValue(c.u('update orch_parallel_settings set limit_count=? where singleton=1',limit).changes===1,'設定を保存できませんでした。');
+      return parallelStatus();
+    });
+  }
+  const classes=id=>JSON.parse(c.q('select classes from orch_connections where id=?',id)?.classes??'[]');
+  const project=id=>{
+    writable();const row=c.q('select data from orch_projects where id=?',id);
+    requireValue(row,'プロジェクトが見つかりません。',404);return JSON.parse(row.data);
+  };
+  const runRow=id=>{
+    writable();const row=c.q('select r.*,j.state,j.approval,j.body,j.due from orch_runs r join jobs j using(id) where r.id=?',id);
+    requireValue(row,'実行記録が見つかりません。',404);return row;
+  };
+  function allowed(p,id){
+    requireValue(p.allowed.includes(id)&&connections.has(id)&&classes(id).includes(p.classification),'このプロジェクト区分で許可されていない接続先です。',403);
+    return connections.get(id);
+  }
+  function validateRoute(p,s,spec){
+    if(spec)assertPermission(spec,s,p);
+    const adapter=allowed(p,s.connection);
+    const expected=meta(adapter);
+    if(!Object.hasOwn(s,'model')&&adapter.legacyDestination)expected.destination=adapter.legacyDestination;
+    requireValue(match(expected,meta({...s,id:s.connection})),'接続設定が変わりました。新しい計画で確認してください。');
+    if(Object.hasOwn(s,'model'))requireValue(s.model===null?adapter.defaultModel==null:adapter.models?.includes(s.model),'選択したモデルを利用できません。モデルを見直して新しい実行を作成してください。');
+    return adapter;
+  }
+  function modelsFor(p,values){
+    const roles=orderFor(p.roles);
+    if(values!==undefined)requireValue(exact(values,roles),'各役割のモデルを指定してください。',400);
+    return Object.fromEntries(roles.map(role=>{
+      const a=allowed(p,p.roles[role]),value=values?.[role]??a.defaultModel??null;
+      requireValue(value===null||a.models?.includes(value),'接続先の候補からモデルを選んでください。',400);
+      return [role,value];
+    }));
+  }
+  const projectPin=(p,includeFolder)=>({classification:p.classification,allowed:p.allowed,roles:p.roles,roleModels:modelsFor(p,p.roleModels),...(includeFolder?{folder:p.folder??null}:{}),permissionGeneration:p.permissionGeneration??0});
+  // A planner only receives edit access when the approved per-stage mapping says so.
+  // Keep the legacy folderAccess fallback exactly as it was for saved contracts.
+  function effectiveAccess(spec,role){return spec.stageAccess?.[role]??(spec.folderAccess==='edit'&&role!=='worker'?'read':spec.folderAccess??'none');}
+  function permissionFor(spec,route){
+    const access=effectiveAccess(spec,route.role),before=spec.routes.slice(0,spec.routes.findIndex(x=>x.role===route.role));
+    const operations=access==='read'?[workspaceOperationLabels.list,workspaceOperationLabels.read]:
+      access==='edit'?[workspaceOperationLabels.list,workspaceOperationLabels.read,workspaceOperationLabels.mkdir,workspaceOperationLabels.write]:[];
+    if(access==='edit'&&spec.normalPermissionId&&spec.stageFileActions?.[route.role]){
+      operations.push(...spec.stageFileActions[route.role].map(action=>workspaceOperationLabels[action]));
+    }
+    const shares=['依頼本文'];
+    if(before.length)shares.push('前工程の成果（'+before.map(stage=>labels[stage.role]).join('・')+'）');
+    if(before.some(stage=>effectiveAccess(spec,stage.role)!=='none'))shares.push('前工程の成果にフォルダ由来の抜粋を含む場合があります');
+    if(spec.goalMode&&route.role!=='planner')shares.push('再実行時には各担当の直近の返答・未達条件とレビュー指摘（ファイルの抜粋を含む場合があります）');
+    if(access!=='none')shares.push('LORD経由の一覧・読み取り結果・操作結果');
+    return {target:access==='none'?'なし':spec.folder.root+'/'+spec.folder.path,operations,shares,recipient:route.connection+' / '+route.destination,expires:spec.executionDue??spec.due};
+  }
+  function assertPermission(spec,route,p){
+    requireValue(route.permission&&match(route.permission,permissionFor(spec,route))&&route.permission.expires===(spec.executionDue??spec.due)&&Date.now()<route.permission.expires,'この計画には工程ごとの許可記録がありません。新しい計画を作成してください。');
+    if(spec.normalPermissionId)requireValue(normalContractEligible(spec,p),'通常利用の許可または作業フォルダが変わりました。');
+    const usesFolder=spec.routes.some(item=>effectiveAccess(spec,item.role)!=='none');
+    if(usesFolder)requireValue(match(p.folder??null,spec.projectSnapshot.folder??null),'フォルダの信頼設定が変わりました。実行を作り直してください。',403);
+    requireValue(match(projectPin(p,usesFolder),spec.projectSnapshot),'プロジェクトの担当・モデル・送信先設定が変わりました。新しい計画で確認してください。');
+  }
+  async function available(adapter){try{return await adapter.available()===true;}catch{return false;}}
+  function normalProjectRoutes(p){
+    const models=modelsFor(p,p.roleModels);
+    return orderFor(p.roles).map(role=>({role,...meta(allowed(p,p.roles[role])),model:models[role]}));
+  }
+  function projectAbsolutePath(p){
+    requireValue(p.folder?.trusted===true&&p.folder.root===folders.rootLabel,'信頼済みのプロジェクトフォルダを確認してください。',403);
+    return join(p.folder.root,p.folder.path);
+  }
+  function dispositions(projectId){
+    const result=new Map();
+    for(const row of all('select a.proof from attempts a join orch_runs r on r.id=a.j where r.project=? order by a.rowid',projectId)){
+      for(const op of JSON.parse(row.proof??'{}').fileOperations??[]){
+        if(op.action==='restored')result.set(op.restoreRef,'restored');
+        if(op.action==='purge-trash-requested')result.set(op.restoreRef,'pending');
+        if(op.action==='purged-trash')result.set(op.restoreRef,'purged');
+      }
+    }
+    return result;
+  }
+  function priorTrashReceipts(p){
+    const receipts=new Map();
+    for(const row of all('select r.id as run,r.contract,j.state as runState,a.a as attempt,a.p,a.proof from orch_runs r join jobs j using(id) join attempts a on a.j=r.id where r.project=?',p.id)){
+      let contract;try{contract=JSON.parse(row.contract);}catch{continue;}
+      if(contract.folder?.bindingId!==p.folder?.bindingId||!contract.normalPermissionId||!['completed','held'].includes(row.runState))continue;
+      const proof=JSON.parse(row.proof??'{}');
+      for(const operation of proof.fileOperations??[]){
+        if(operation.action==='trashed'&&typeof operation.restoreRef==='string'&&typeof operation.path==='string'&&
+          /^[0-9a-f-]{36}$/i.test(operation.restoreRef)&&/^[a-f0-9]{64}$/i.test(operation.restoreDigest??'')&&
+          contract.stageFileActions?.[row.p]?.includes('trash')){
+          receipts.set(operation.restoreRef,{restoreRef:operation.restoreRef,path:operation.path,restoreDigest:operation.restoreDigest,
+            sourceRun:row.run,sourceAttempt:row.attempt,sourceRole:row.p});
+        }
+        if(['restored','purged','deleted'].includes(operation.action)&&typeof operation.restoreRef==='string')receipts.delete(operation.restoreRef);
+      }
+    }
+    const terminal=dispositions(p.id);
+    return [...receipts.values()].filter(item=>!terminal.has(item.restoreRef)).sort((a,b)=>a.path.localeCompare(b.path,'ja'));
+  }
+  function cargoCleanupOption(p){
+    try{
+      const evidence=inspectGeneratedCargoTarget(projectAbsolutePath(p));
+      return {path:evidence.path,eligible:evidence.eligible===true,reason:evidence.reason,treeDigest:evidence.treeDigest,entries:evidence.entries,bytes:evidence.bytes,token:evidence.token};
+    }catch(error){
+      if(!(error instanceof GeneratedCargoTargetError))throw error;
+      return {path:cleanupCargoTarget,eligible:false,reason:error.message};
+    }
+  }
+  function cleanupOptions(id){
+    const p=project(id);
+    requireValue(p.normalPermissionId&&p.folder?.trusted,'通常実行とフォルダの信頼を確認してください。',403);
+    const files=trustedRun(p,{folder:p.folder});
+    const receipts=priorTrashReceipts(p).filter(item=>{
+      try{return files.trashStatus({id:item.restoreRef,expectedPath:item.path,expectedDigest:item.restoreDigest}).present===true;}
+      catch{return false;}
+    });
+    const cargo=cargoCleanupOption(p);
+    let ignoreTemp;
+    try{const v=inspectTempIgnoreRule(projectAbsolutePath(p));ignoreTemp={eligible:v.eligible&&!v.alreadyIgnored,alreadyIgnored:v.alreadyIgnored};}
+    catch{ignoreTemp={eligible:false,reason:'無視設定の状態を確認できません。'};}
+    return {ignoreTemp,receipts:receipts.map(({restoreRef,path})=>({restoreRef,path})),
+      cargoTargets:[{path:cargo.path,eligible:cargo.eligible===true,...(Number.isInteger(cargo.entries)?{entries:cargo.entries,bytes:cargo.bytes}:{}),
+        ...(cargo.eligible===true?{}:{reason:cargo.reason??'削除条件を確認できません。'})}]};
+  }
+  function freezeCleanupSelection(p,selection){
+    if(selection===undefined)return undefined;
+    requireValue(cleanupSelectionShape(selection),'追加の整理対象を確認してください。',400);
+    const files=trustedProjectFiles(p.folder.root,p.folder.path);
+    const selectedReceipts=priorTrashReceipts(p).filter(item=>{
+      if(!selection.receipts.includes(item.restoreRef))return false;
+      try{return files.trashStatus({id:item.restoreRef,expectedPath:item.path,expectedDigest:item.restoreDigest}).present===true;}
+      catch{return false;}
+    });
+    requireValue(selectedReceipts.length===selection.receipts.length,'選択した退避記録を確認してください。',409);
+    const targets=[];
+    for(const requested of selection.cargoTargets){
+      const option=cargoCleanupOption(p);
+      requireValue(option.path===requested&&option.eligible===true,'Cargo の生成物は削除条件を満たしていません。',409);
+      targets.push({path:option.path,treeDigest:option.treeDigest,entries:option.entries,bytes:option.bytes});
+    }
+    let ignoreTemp;
+    if(selection.ignoreTemp){
+      const rule=inspectTempIgnoreRule(projectAbsolutePath(p));
+      requireValue(rule.eligible&&!rule.alreadyIgnored,'無視規則の追記条件を確認してください。',409);
+      ignoreTemp={rule:rule.rule,path:rule.path,beforeDigest:rule.beforeDigest};
+    }
+    return {receipts:selectedReceipts,cargoTargets:targets,...(ignoreTemp?{ignoreTemp}:{})};
+  }
+  function cleanupBaseline(id){
+    const row=c.q('select manifest,frozen,captured from orch_cleanup_baselines where run=?',id);
+    if(!row)return null;
+    try{return {manifest:JSON.parse(row.manifest),frozen:JSON.parse(row.frozen),captured:row.captured};}
+    catch{throw new OrchestrationError('整理前の記録を確認できません。');}
+  }
+  function cleanupManifestReason(reason){
+    return ({'entry-limit':'変更済みファイルが上限を超えています。','byte-limit':'変更済みファイルの記録量が上限を超えています。','protected-path':'保護されたパスが含まれています。','head-changed':'記録中にGitの履歴が変わりました。','current-unavailable':'作業後の状態を取得できません。','baseline-missing':'整理前の記録がありません。','comparison-limit':'変更されたファイルが表示上限を超えています。'}[reason]??'状態を最後まで記録できません。');
+  }
+  function successfulCleanupPaths(id){
+    const paths=new Set();
+    const successful=new Set(['created','updated','directory-created','planner-record-created','moved','renamed','trashed','deleted']);
+    for(const row of all('select proof from attempts where j=? order by rowid',id)){
+      for(const op of JSON.parse(row.proof??'{}').fileOperations??[]){
+        if(op.action==='temp-ignore-confirmed'&&op.unchanged!==true&&op.path==='.gitignore')paths.add(op.path);
+        if(!successful.has(op.action))continue;
+        if(typeof op.path==='string')paths.add(op.path);
+        if(['moved','renamed'].includes(op.action)&&typeof op.to==='string')paths.add(op.to);
+        if(op.inventory?.version===1&&Array.isArray(op.inventory.suffixes)&&typeof op.inventory.from==='string'){
+          for(const suffix of op.inventory.suffixes){
+            if(typeof suffix!=='string')continue;
+            const source=suffix?op.inventory.from+'/'+suffix:op.inventory.from;
+            paths.add(source);
+            if(typeof op.inventory.to==='string')paths.add(suffix?op.inventory.to+'/'+suffix:op.inventory.to);
+          }
+        }
+      }
+    }
+    return [...paths].sort();
+  }
+  function cleanupManifestComparison(id,p){
+    const baseline=cleanupBaseline(id);
+    if(!baseline)return {comparison:{complete:false,reason:'baseline-missing',preserved:[],targets:[],unexpected:[],preservedCount:0,targetCount:0,unexpectedCount:0,changedCount:0},gate:{complete:false,unexpectedCount:0}};
+    let after;
+    try{after=captureCleanupManifest(projectAbsolutePath(p));}
+    catch(error){
+      if(error instanceof CleanupGitError)return {baseline:{captured:baseline.captured,coverage:baseline.manifest.coverage},comparison:{complete:false,reason:'current-unavailable',preserved:[],targets:[],unexpected:[],preservedCount:0,targetCount:0,unexpectedCount:0,changedCount:0},gate:{complete:false,unexpectedCount:0}};
+      throw error;
+    }
+    const full=compareCleanupManifests(baseline.manifest,after,successfulCleanupPaths(id));
+    // Keep the complete decision and its digest; only the displayed sample is bounded.
+    function sample(items=[]){
+      const rows=[];let bytes=0;
+      for(const item of items){
+        bytes+=Buffer.byteLength(JSON.stringify(item));
+        if(rows.length===100||bytes>8192)break;
+        rows.push(item);
+      }
+      return rows;
+    }
+    const comparison={complete:full.complete,reason:full.reason,digest:full.digest};
+    for(const [list,count] of [['unexpected','unexpectedCount'],['targets','targetCount'],['preserved','preservedCount']]){
+      comparison[list]=sample(full[list]);
+      comparison[count]=full[list]?.length??0;
+      if(comparison[list].length<comparison[count])comparison.truncated=true;
+    }
+    comparison.changedCount=full.changed?.length??0;
+    return {baseline:{captured:baseline.captured,coverage:baseline.manifest.coverage},after:{coverage:after.coverage},comparison,gate:{complete:full.complete===true,unexpectedCount:full.unexpected?.length??0,digest:full.digest}};
+  }
+  function workspaceReady(p,forStart=false){
+    if(!p.normalPermissionId)return false;
+    try{const status=normalWorkspaces.status(p.id,{expectedIdentity:p.normalWorkspaceIdentity});return status.enabled===true&&(!forStart||status.availableForStart===true)&&match(status.identity,p.normalWorkspaceIdentity);}catch{return false;}
+  }
+  function normalContractEligible(spec,p){
+    return !!spec.normalPermissionId&&p.id===spec.projectId&&spec.normalPermissionId===p.normalPermissionId&&
+      isNormalPreset(spec.routes)&&normalProjectPolicyReady(c)&&workspaceReady(p);
+  }
+  function sameOrNestedFolder(a,b){
+    if(!a||!b||a.root!==b.root)return false;
+    const clean=value=>String(value).replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
+    const x=clean(a.path),y=clean(b.path);return x===y||x.startsWith(y+'\\')||y.startsWith(x+'\\');
+  }
+  function normalLaneAvailable(spec){
+    const status=parallelStatus();requireValue(status.used<status.limit,'同時実行数の上限に達しています。',409,{parallel:status});
+    const candidate=spec.projectSnapshot?.folder??spec.folder??null;
+    for(const lane of laneRows()){
+      requireValue(lane.project!==spec.projectId,'同じプロジェクトの実行が確認待ちです。');
+      const other=JSON.parse(c.q('select contract from orch_runs where id=?',lane.run).contract);
+      requireValue(!sameOrNestedFolder(candidate,other.projectSnapshot?.folder??other.folder??null),'同じ、または重なる作業フォルダの実行が確認待ちです。');
+    }
+  }
+  function setNormalPermission(id,b){
+    requireValue(exact(b,['enabled','previous'])&&typeof b.enabled==='boolean'&&(b.previous===null||typeof b.previous==='string'),'通常利用の設定を確認してください。',400);
+    let created;
+    try{
+      const updated=c.tx(()=>{
+        const p=project(id);
+        requireValue((p.normalPermissionId??null)===b.previous,'通常利用の設定が変わりました。再取得してください。');
+        if(b.enabled){
+          requireValue(normalProjectPolicyReady(c)&&isNormalPreset(normalProjectRoutes(p)),'対応する担当とモデルを保存してから有効にしてください。');
+          if(p.normalPermissionId)return p;
+          if(p.normalWorkspaceIdentity)normalWorkspaces.disable(id,p.normalWorkspaceIdentity);
+          created=normalWorkspaces.enable(id);
+          requireValue(created.enabled&&created.identity,'Devinの作業フォルダを確認できません。');
+          p.normalPermissionId=randomUUID();p.normalWorkspaceIdentity=created.identity;
+        }else{
+          if(!p.normalPermissionId)return p;
+          delete p.normalPermissionId;delete p.fileActionDefaults;
+        }
+        p.permissionGeneration=(p.permissionGeneration??0)+1;
+        c.u('update orch_projects set data=? where id=?',JSON.stringify(p),id);
+        return p;
+      });
+      if(!b.enabled)return cleanDisabledWorkspace(id);
+      return {...updated,normalWorkspaceReady:workspaceReady(updated)};
+    }catch(e){
+      if(created&&!project(id).normalPermissionId)normalWorkspaces.disable(id,created.identity);
+      throw e;
+    }
+  }
+  function cleanDisabledWorkspace(id){
+    return c.tx(()=>{
+      const p=project(id);
+      if(p.normalPermissionId||!p.normalWorkspaceIdentity)return p;
+      try{normalWorkspaces.disable(id,p.normalWorkspaceIdentity);}
+      catch{return {...p,normalWorkspaceCleanupPending:true};}
+      delete p.normalWorkspaceIdentity;
+      c.u('update orch_projects set data=? where id=?',JSON.stringify(p),id);return p;
+    });
+  }
+  async function catalog(){
+    const ready=prepared();
+    return {prepared:ready,normalPermissionsReady:ready&&normalProjectPolicyReady(c),goalLimits:{maxRounds:GOAL_MAX_ITERATIONS,maxCalls:GOAL_DEFAULT_MODEL_CALLS,callOptions:GOAL_CALL_OPTIONS},parallel:ready?parallelStatus():{limit:1,used:0,active:0,held:0,available:1},connections:await Promise.all([...connections.values()].map(async a=>({
+      ...meta(a),id:a.id,models:a.models??[],defaultModel:a.defaultModel??null,available:await available(a),classifications:ready?classes(a.id):[]
+    }))),projects:ready?all('select data from orch_projects order by rowid desc').map(r=>{const p=JSON.parse(r.data);return p.normalPermissionId?{...p,normalWorkspaceReady:workspaceReady(p,true),normalWorkspacePath:p.normalWorkspaceIdentity?.path}:p;}):[]};
+  }
+  function registerConnection(b){
+    writable();requireValue(exact(b,['id','classifications','previous'])&&connections.has(b.id)&&uniqueList(b.classifications,x=>classifications.includes(x))&&uniqueList(b.previous,x=>classifications.includes(x)),'接続先と許可する区分を確認してください。',400);
+    c.tx(()=>{
+      requireValue(match(classes(b.id),b.previous),'別の画面で送信許可が変わりました。再取得してください。');
+      c.u('insert into orch_connections values(?,?) on conflict(id) do update set classes=excluded.classes',b.id,JSON.stringify(b.classifications));
+      if(!match([...b.previous].sort(),[...b.classifications].sort()))for(const row of all('select id,data from orch_projects')){
+        const p=JSON.parse(row.data);
+        if((p.allowed.includes(b.id)||Object.values(p.roles).includes(b.id))&&b.previous.includes(p.classification)!==b.classifications.includes(p.classification)){
+          p.permissionGeneration=(p.permissionGeneration??0)+1;c.u('update orch_projects set data=? where id=?',JSON.stringify(p),row.id);
+        }
+      }
+    });
+    return {ok:true};
+  }
+  function bindProject(p,input,created){
+    requireValue(exact(input,['mode','path'])||exact(input,['mode','path','trusted'])&&typeof input.trusted==='boolean','フォルダの指定を確認してください。',400);
+    requireValue(['existing','new'].includes(input.mode)&&typeof input.path==='string','フォルダの登録方法を確認してください。',400);
+    const same=p.folder?.root===folders.rootLabel&&p.folder.path===input.path;
+    const bound=folders.bind({mode:same?'existing':input.mode,path:input.path});
+    created.push(bound);
+    const trusted=input.trusted===true;
+    const folder={mode:same?p.folder.mode:bound.mode,path:bound.path,root:folders.rootLabel,trusted,bindingId:same&&p.folder.trusted===trusted?p.folder.bindingId:randomUUID()};
+    if(folder.trusted){
+      folder.identity=trustedProjectFiles(folder.root,folder.path).identity;
+      if(same&&p.folder.trusted)requireValue(match(folder.identity,p.folder.identity),'登録したフォルダが置き換わっています。一度信頼を解除してください。');
+    }
+    return folder;
+  }
+  function trustedRun(p,s){
+    const binding=p.folder;
+    requireValue(binding?.trusted&&binding.bindingId===s.folder.bindingId&&binding.root===folders.rootLabel,'フォルダの信頼設定が変わりました。実行を作り直してください。',403);
+    const files=trustedProjectFiles(binding.root,binding.path);
+    requireValue(match(files.identity,s.folder.identity),'フォルダの実体が変わりました。もう一度信頼を確認してください。',403);
+    return files;
+  }
+  function qualificationDirectoryEntries(spec,p){
+    trustedRun(p,spec);
+    return readdirSync(join(spec.folder.root,spec.folder.path));
+  }
+  function setFolder(id,b){
+    requireValue(exact(b,['folder','previous']),'対象フォルダの変更内容を確認してください。',400);
+    const created=[];
+    try{return c.tx(()=>{
+      const p=project(id);
+      requireValue((p.folder?.bindingId??null)===b.previous,'登録先が変わりました。再取得してください。');
+      if(b.folder===null)delete p.folder;else p.folder=bindProject(p,b.folder,created);
+      if((p.folder?.bindingId??null)!==b.previous){delete p.stageAccessDefaults;delete p.fileActionDefaults;}
+      c.u('update orch_projects set data=? where id=?',JSON.stringify(p),id);
+      return p;
+    });}catch(e){for(const x of created)if(x.created)folders.rollback(x);throw e;}
+  }
+  function checkPermissionGeneration(p,b){
+    requireValue(b.expectedPermissionGeneration===(p.permissionGeneration??0),'プロジェクトの担当設定が変わりました。再取得して権限を確認してください。');
+  }
+  function validateStageAccess(stages,roles,cap,{plannerEdit=false}={}){
+    requireValue(exact(stages,roles)&&roles.every(role=>stages[role]==='none'||
+      stages[role]==='read'&&['read','edit'].includes(cap)||
+      stages[role]==='edit'&&(role==='worker'||role==='planner'&&plannerEdit)&&cap==='edit'),
+      '各工程のフォルダ権限を確認してください。',400);
+  }
+  function setAccessDefaults(id,b){
+    const hasActions=Object.hasOwn(b??{},'stageFileActions');
+    const keys=['expectedFolderBinding','expectedPermissionGeneration','previous','stageAccess',...(hasActions?['stageFileActions','previousFileActions']:[])];
+    requireValue(exact(b,keys),'保存する権限を確認してください。',400);
+    return c.tx(()=>{
+      const p=project(id);
+      requireValue(p.folder?.trusted&&b.expectedFolderBinding===p.folder.bindingId,'信頼済みフォルダの設定が変わりました。再取得してください。');
+      checkPermissionGeneration(p,b);
+      requireValue(sameMapping(b.previous,p.stageAccessDefaults??null),'権限の既定値が別の画面で変わりました。再取得してください。');
+      validateStageAccess(b.stageAccess,orderFor(p.roles),'edit',{plannerEdit:!!p.normalPermissionId&&isNormalPreset(normalProjectRoutes(p))});
+      modelsFor(p,p.roleModels);
+      trustedRun(p,{folder:p.folder});
+      requireValue(match(b.previousFileActions??null,p.fileActionDefaults??null),'整理操作の既定値が変わりました。再取得してください。');
+      if(hasActions){
+        const actions=normalizedFileActions(b.stageFileActions,b.stageAccess,!!p.normalPermissionId&&isNormalPreset(normalProjectRoutes(p)));
+        if(actions.planner.length||actions.worker.length)p.fileActionDefaults=actions;
+        else delete p.fileActionDefaults;
+      }
+      p.stageAccessDefaults=b.stageAccess;
+      c.u('update orch_projects set data=? where id=?',JSON.stringify(p),id);
+      return p;
+    });
+  }
+  function registerProject(b){
+    const keys=['name','classification','allowed','roles'];
+    if(b&&Object.hasOwn(b,'roleModels'))keys.push('roleModels');
+    if(b&&Object.hasOwn(b,'folder'))keys.push('folder');
+    writable();requireValue(exact(b,keys)&&typeof b.name==='string'&&b.name.trim()&&b.name.length<=100&&classifications.includes(b.classification)&&
+      uniqueList(b.allowed,x=>connections.has(x))&&b.allowed.length&&validRoles(b.roles),'名前・公開区分・各担当を指定してください。',400);
+    const p={id:randomUUID(),name:b.name.trim(),classification:b.classification,allowed:b.allowed,roles:b.roles};
+    const created=[];
+    try{
+      return c.tx(()=>{
+        for(const id of [...p.allowed,...Object.values(p.roles)])allowed(p,id);
+        p.roleModels=modelsFor(p,b.roleModels);
+        if(b.folder!=null)p.folder=bindProject(p,b.folder,created);
+        c.u('insert into orch_projects values(?,?)',p.id,JSON.stringify(p));return p;
+      });
+    }catch(error){for(const x of created)if(x.created)folders.rollback(x);throw error;}
+  }
+  function persistAssignment(previous,next){
+    // Old routes may already have lost their class permission. Read only the saved
+    // model/default for comparison; new destinations still pass allowed().
+    const oldModels=Object.fromEntries(Object.entries(previous.roles).map(([role,id])=>[role,previous.roleModels?.[role]??connections.get(id)?.defaultModel??null]));
+    const changed=assignmentChanged(previous.roles,oldModels,next.roles,next.roleModels);
+    const sameAllowed=previous.allowed.length===next.allowed.length&&next.allowed.every(id=>previous.allowed.includes(id));
+    if(!changed&&sameAllowed)return previous;
+    if(sameAllowed)next.allowed=previous.allowed;
+    if(changed){
+      delete next.normalPermissionId;delete next.fileActionDefaults;
+      if(previous.stageAccessDefaults)next.stageAccessDefaults=Object.fromEntries(orderFor(next.roles).map(role=>[
+        role,previous.roles[role]===next.roles[role]&&oldModels[role]===next.roleModels[role]?previous.stageAccessDefaults[role]??'none':'none'
+      ]));
+    }
+    next.permissionGeneration=(previous.permissionGeneration??0)+1;
+    c.u('update orch_projects set data=? where id=?',JSON.stringify(next),previous.id);
+    return next;
+  }
+  function afterAssignmentSave(p){
+    // Revocation is committed before touching the native CLI workspace.
+    return !p.normalPermissionId&&p.normalWorkspaceIdentity?cleanDisabledWorkspace(p.id):p;
+  }
+  function setRouting(id,b){
+    requireValue(exact(b,['roles','roleModels','allowed','previous'])&&validRoles(b.roles)&&exact(b.roleModels,orderFor(b.roles))&&
+      uniqueList(b.allowed,x=>connections.has(x))&&b.allowed.length&&exact(b.previous,['roles','roleModels','allowed']),'担当・モデル・許可する接続先を確認してください。',400);
+    return afterAssignmentSave(c.tx(()=>{
+      const p=project(id),old=b.previous;
+      requireValue(sameMapping(old.roles,p.roles)&&sameMapping(old.roleModels,p.roleModels??null)&&match(old.allowed,p.allowed),'別の画面で担当設定が変わりました。再取得してください。');
+      const next={...p,allowed:b.allowed,roles:b.roles};
+      for(const key of next.allowed)allowed(next,key);
+      next.roleModels=modelsFor(next,b.roleModels);
+      return persistAssignment(p,next);
+    }));
+  }
+  function setModels(id,b){
+    requireValue(exact(b,['roleModels','previous'])&&validRoles(b.roleModels),'モデルの変更内容を確認してください。',400);
+    return afterAssignmentSave(c.tx(()=>{
+      const p=project(id);
+      const samePrevious=sameMapping(b.previous,p.roleModels??null);
+      requireValue(samePrevious,'別の画面でモデルが変更されました。再取得してください。');
+      return persistAssignment(p,{...p,roleModels:modelsFor(p,b.roleModels)});
+    }));
+  }
+  function prepare(id,b){
+    const hasBinding=Object.hasOwn(b??{},'expectedFolderBinding');
+    const keys=['task',...['goalMode','goalMaxCalls','cleanupSelection','stageFileActions','stageAccess','folderAccess','expectedFolderBinding','expectedPermissionGeneration'].filter(k=>Object.hasOwn(b??{},k))];
+    requireValue(exact(b,keys)&&typeof b.task==='string'&&b.task.trim()&&Buffer.byteLength(b.task)<=6000,'依頼本文は1～6000バイトで入力してください。',400);
+    requireValue(!Object.hasOwn(b,'folderAccess')||['read','edit'].includes(b.folderAccess),'フォルダ権限を確認してください。',400);
+    requireValue(!Object.hasOwn(b,'goalMode')||typeof b.goalMode==='boolean','ゴールまで進める設定を確認してください。',400);
+    requireValue(!Object.hasOwn(b,'goalMaxCalls')||(b.goalMode===true&&GOAL_CALL_OPTIONS.includes(b.goalMaxCalls)),
+      'ゴール実行の呼び出し上限を選択してください。',400);
+    requireValue(!hasBinding||typeof b.expectedFolderBinding==='string'||b.expectedFolderBinding===null,'対象フォルダを再取得してください。',400);
+    return c.tx(()=>{
+      const p=project(id);
+      const models=modelsFor(p,p.roleModels);
+      const roles=orderFor(p.roles),stageAccess=b.stageAccess;
+      if(Object.hasOwn(b,'expectedPermissionGeneration'))checkPermissionGeneration(p,b);
+      const normalCandidate=!!p.normalPermissionId&&isNormalPreset(roles.map(role=>({role,...meta(allowed(p,p.roles[role])),model:models[role]})));
+      if(stageAccess!==undefined)validateStageAccess(stageAccess,roles,b.folderAccess,{plannerEdit:normalCandidate&&b.task!==qualificationTask&&b.task!==oldTask});
+      const effective=role=>stageAccess?.[role]??b.folderAccess??'none';
+      const usesFolder=roles.some(role=>effective(role)!=='none');
+      if(usesFolder||hasBinding){
+        const currentBinding=p.folder?.bindingId??null;
+        requireValue(hasBinding&&b.expectedFolderBinding===currentBinding,
+          'プロジェクトのフォルダ設定が変わりました。プロジェクト一覧を再取得してから、フォルダ権限を確認し直してください。',409,
+          {currentFolderBinding:currentBinding,currentFolder:p.folder?{root:p.folder.root,path:p.folder.path,mode:p.folder.mode,trusted:p.folder.trusted,bindingId:currentBinding}:null});
+      }
+      if(usesFolder){
+        requireValue(p.folder?.trusted,'フォルダを信頼してから実行してください。',403);
+        trustedRun(p,{folder:p.folder});
+      }
+      const created=Date.now(),due=created+30*60_000;
+      const spec={projectId:id,classification:p.classification,task:b.task.trim(),due,projectSnapshot:projectPin(p,usesFolder),
+        ...(usesFolder?{folder:p.folder,folderAccess:b.folderAccess}:{}),...(stageAccess?{stageAccess}:{}),
+        routes:roles.map(role=>({role,...meta(allowed(p,p.roles[role])),model:models[role]}))};
+      if(spec.task!==qualificationTask&&spec.task!==oldTask&&p.normalPermissionId&&isNormalPreset(spec.routes))spec.normalPermissionId=p.normalPermissionId;
+      if(b.goalMode===true){
+        requireValue(!!spec.normalPermissionId&&isNormalPreset(spec.routes),'ゴールまで進める機能は通常実行の4工程でのみ使えます。',400);
+        spec.goalMode=true;spec.goalLimits={maxRounds:GOAL_MAX_ITERATIONS,maxCalls:b.goalMaxCalls??GOAL_DEFAULT_MODEL_CALLS};
+      }
+      if(Object.hasOwn(b,'stageFileActions')){
+        const actions=normalizedFileActions(b.stageFileActions,stageAccess,!!spec.normalPermissionId&&p.folder?.trusted&&b.folderAccess==='edit');
+        if(actions.planner.length||actions.worker.length){
+          checkPermissionGeneration(p,b);
+          spec.stageFileActions=actions;
+        }
+      }
+      if(Object.hasOwn(b,'cleanupSelection')){
+        requireValue(b.goalMode===true&&!!spec.normalPermissionId&&p.folder?.trusted===true&&
+          stageAccess?.reviewer==='read','整理状態の確認には通常実行とレビュー担当の読み取り許可が必要です。',403);
+        checkPermissionGeneration(p,b);
+        if(b.cleanupSelection?.ignoreTemp)requireValue(stageAccess?.worker==='edit','無視規則の追記には実装担当の書き込み許可が必要です。',403);
+        const cleanupSelection=freezeCleanupSelection(p,b.cleanupSelection);
+        if(cleanupSelection.receipts.length||cleanupSelection.cargoTargets.length){
+          requireValue(stageAccess?.worker==='edit'&&spec.stageFileActions?.worker?.includes('delete'),
+            '追加の整理対象の完全削除には実装担当の完全削除許可が必要です。',403);
+        }
+        spec.cleanupSelection=cleanupSelection;
+        // New cleanup runs pin a file-by-file baseline before the first model call.
+        // Existing contracts remain counts-only and are never reinterpreted.
+        spec.cleanupManifestVersion=1;
+      }
+      if(spec.normalPermissionId){
+        spec.executionLeaseMs=24*60*60_000;
+        // This is only the maximum permission envelope. The job deadline is reset to
+        // approval time plus this lease below, so a draft never gains execution time.
+        spec.executionDue=due+spec.executionLeaseMs;
+      }
+      for(const route of spec.routes)route.permission=permissionFor(spec,route);
+      if(spec.task===qualificationTask){
+        try{assertQualificationSpec(spec);}catch{throw new OrchestrationError('合成権限確認の対象設定が一致しません。固定の担当・モデル・新規フォルダ・工程別権限を確認してください。',400);}
+        requireValue(qualificationDirectoryEntries(spec,p).length===0,'合成確認フォルダは空である必要があります。',409);
+      }
+      const contract=JSON.stringify(spec);
+      const body=JSON.stringify({type:'project-orchestration',project:id,contractDigest:hash(contract)});
+      const rid='orch-'+randomUUID();
+      c.u("insert into jobs(id,body,due,state,n) values(?,?,?,'draft',0)",rid,body,due);
+      c.u('insert into orch_runs(id,project,contract,created) values(?,?,?,?)',rid,id,contract,created);
+      return {id:rid};
+    });
+  }
+  function list(id){
+    project(id);
+    const rows=all(`select r.id,r.created as createdAt,j.state,j.due,json_extract(r.contract,'$.task') as task
+      from orch_runs r join jobs j using(id) where r.project=? order by r.created desc,r.rowid desc`,id);
+    return {runs:rows.map(previewRun)};
+  }
+  function previewRun({task,...run}){
+    const chars=Array.from(typeof task==='string'?task.replace(/[\s\p{Cc}\u202a-\u202e\u2066-\u2069]+/gu,' ').trim():'');
+    return {...run,taskPreview:chars.slice(0,64).join('')+(chars.length>64?'…':'')};
+  }
+  function listPage(params){
+    const anchored=Object.hasOwn(params??{},'anchorRunId');
+    requireValue(exact(params,anchored?['offset','query','anchorRunId']:['offset','query'])&&Number.isSafeInteger(params.offset)&&params.offset>=0&&
+      typeof params.query==='string'&&params.query.length<=120&&(!anchored||typeof params.anchorRunId==='string'&&
+      Buffer.byteLength(params.anchorRunId)<=128&&params.anchorRunId.trim().length>0),'検索条件を確認してください。',400);
+    if(!prepared())return {runs:[],total:0,...(anchored?{resolvedOffset:0,anchorFound:false}:{})};
+    const pageSize=5,order='r.created desc,r.rowid desc';
+    const term=params.query.trim();
+    const source=`from orch_runs r join jobs j using(id) join orch_projects p on p.id=r.project`;
+    const where=term?` where instr(lower(json_extract(r.contract,'$.task')),lower(?))>0
+      or instr(lower(json_extract(p.data,'$.name')),lower(?))>0 or instr(lower(r.id),lower(?))>0`:'';
+    const values=term?[term,term,term]:[];
+    // A read snapshot keeps the page and its position together when another connection adds a run.
+    c.db.exec('savepoint list_page');
+    try{
+      let total,offset=params.offset,anchorFound=false;
+      if(anchored){
+        const stats=c.q(`select count(*) n,max(case when id=? then position end) as position
+          from (select r.id,row_number() over (order by ${order})-1 as position ${source}${where})`,params.anchorRunId,...values);
+        total=stats.n;
+        anchorFound=stats.position!==null;
+        const position=anchorFound?stats.position:Math.min(offset,Math.max(total-1,0));
+        offset=Math.floor(position/pageSize)*pageSize;
+      }else total=c.q('select count(*) n '+source+where,...values).n;
+      const rows=all(`select r.id,r.project as projectId,json_extract(p.data,'$.name') as projectName,
+        r.created as createdAt,j.state,j.due,json_extract(r.contract,'$.task') as task
+        ${source}${where} order by ${order} limit ? offset ?`,...values,pageSize,offset);
+      return {runs:rows.map(previewRun),total,...(anchored?{resolvedOffset:offset,anchorFound}:{})};
+    }finally{c.db.exec('release list_page');}
+  }
+  function view(id){
+    const r=runRow(id),s=JSON.parse(r.contract),saved=all('select role,0 as iteration,output,a.state,a.proof from orch_stages t join attempts a on a.a=t.attempt where run=? union all select role,iteration,output,a.state,a.proof from orch_goal_iterations t join attempts a on a.a=t.attempt where run=?',id,id).sort((a,b)=>a.iteration-b.iteration||s.routes.findIndex(x=>x.role===a.role)-s.routes.findIndex(x=>x.role===b.role));
+    const goal=s.goalMode?c.q('select criteria,capabilities,iteration,calls,stalled,causes,review,state from orch_goal_runs where run=?',id):null;
+    let qualificationEligible=false,qualification=null;
+    if(s.task===qualificationTask){
+      try{
+        assertQualificationSpec(s);const p=project(s.projectId);
+        for(const route of s.routes)validateRoute(p,route,s);
+        qualificationEligible=isEligible(c,id)===true&&r.state==='draft'&&qualificationDirectoryEntries(s,p).length===0;
+        qualification={file:qualificationFile,requiredContent:qualificationMarker,folder:qualificationFolder,stageAccess:qualificationAccess,callLimits:qualificationLimits,scope:'単一の合成マーカーファイルのみ'};
+      }catch{/* A changed or malformed draft is not qualification eligible. */}
+    }
+    if(s.task===oldTask){try{assertOldSpec(s);qualification={file:oldFile,requiredContent:oldMarker,folder:oldFolder,stageAccess:oldAccess,callLimits:oldLimits,scope:'旧テスト・再送不可'};}catch{}}
+    let goalProgress,ownerQuestion,displayReason=r.reason;
+    if(s.goalMode){
+      const plan=JSON.parse(goal?.criteria??'[]');
+      let review=JSON.parse(goal?.review??'null');
+      if(goal&&r.state==='held'){
+        const reviewer=saved.find(row=>row.role==='reviewer'&&row.iteration===goal.iteration&&row.state==='rejected');
+        if(reviewer?.output&&['invalid-review','invalid-evidence'].includes(JSON.parse(reviewer.proof??'{}').goalReplyError)){
+          const observed=goalObservations(id,goal.iteration),workerOutput=goalWorkerEvidence(id,goal.iteration);
+          try{
+            review=parseGoalReview(reviewer.output,{criteria:plan,...observed,workerOutput});
+            displayReason='停止時に保存したレビューを証拠と照合し直しました。下に条件ごとの判定と、未達・確認不能の理由を表示しています。依頼は保留のままです。';
+          }catch(error){
+            if(!(error instanceof GoalLoopError))throw error;
+            const partial=recheckReviewerCriteria(reviewer.output,plan,observed,workerOutput);
+            if(partial?.rejected){
+              review=partial;
+              displayReason=`レビューの条件 ${partial.rejected.id} の証拠を受理できませんでした。${partial.rejected.message} 他の条件は保存済みの観測記録で照合し直しました。依頼は保留のままです。`;
+            }
+          }
+        }
+      }
+      const verdicts=new Map((review?.criteria??[]).map(row=>[row.id,row]));
+      const criteria=plan.map(row=>{
+        const verdict=verdicts.get(row.id);
+        return {id:row.id,description:row.description,...(verdict?{status:verdict.status,evidence:verdict.evidence,...(verdict.cause?{cause:verdict.cause}:{})}:{})};
+      });
+      if(!s.cleanupSelection&&r.state==='held'&&r.reason==='owner-decision-needed'&&criteria.some(x=>x.status==='unverifiable')&&criteria.some(x=>x.status==='unmet')){
+        displayReason='確認できない条件があるため、この依頼は停止しました。新しいゴール依頼で「整理状況・Git状態を確認」を選ぶと、検証できる未達項目から続けられます。';
+      }
+      goalProgress={criteria,iteration:goal?.iteration??0,calls:goal?.calls??0,stalled:goal?.stalled??0,state:goal?.state??'planning'};
+    }
+    if(s.goalMode&&r.state==='held'){
+      const planner=saved.find(row=>row.role==='planner'&&row.iteration===0);
+      const rejection=JSON.parse(planner?.proof??'{}').goalReplyError;
+      const rejected=rejection==='invalid-owner-decision';
+      const oldReadCheck=rejection==='invalid-criteria'&&r.reason==='ファイル確認の完了条件には read が必要です。';
+      const oldInspectCheck=rejection==='unsupported-capability'&&r.reason==='LORDは inspect を提供していません。';
+      if(planner?.output&&(rejected||oldInspectCheck||oldReadCheck||rejection==='invalid-json'||planner.state==='verified')){
+        try{
+          const plan=parseGoalPlan(planner.output,{grantedOperations:grantedGoalOperations(s)});
+          if(rejection==='invalid-json'&&plan.notes){
+            displayReason='計画JSONの後に補足文があり、旧版が計画書を保存する前に停止しました。保存済みの返答から計画と補足を読み取れました。この依頼は再送していません。';
+            goalProgress.criteria=plan.criteria.map(({id,description})=>({id,description}));
+            if(plan.ownerDecision.needed)ownerQuestion=plan.ownerDecision.reason;
+          }
+          if(plan.ownerDecision.needed&&(rejected||r.reason===plan.ownerDecision.reason))ownerQuestion=plan.ownerDecision.reason;
+          if(oldInspectCheck&&plan.capabilities.includes('inspect')){
+            displayReason='旧版は整理対象の事前確認（inspect）を計画に指定できなかったため、実装前に停止しました。承認済みの整理権限で計画を照合し直しました。';
+            goalProgress.criteria=plan.criteria.map(({id,description})=>({id,description}));
+            if(plan.ownerDecision.needed)ownerQuestion=plan.ownerDecision.reason;
+          }
+          if(oldReadCheck&&!plan.ownerDecision.needed&&s.routes.find(route=>route.role==='reviewer')?.permission?.operations.includes(workspaceOperationLabels.read)){
+            displayReason='この依頼の読み取りは承認済みです。計画の完了条件で読み取りの記載が省略され、旧版が実装前に停止しました。権限の設定を変えず、新しい依頼で試せます。';
+          }
+        }catch(error){if(!(error instanceof GoalLoopError))throw error;}
+      }
+    }
+    function stageView(route,rec){
+      const proof=JSON.parse(rec?.proof??'{}');
+      const historicalPlanFailure=s.goalMode&&route.role==='planner'&&rec?.state==='rejected'&&
+        r.reason==='所有者判断の項目を確認してください。'&&proof.claudePlannerDiagnostic?.receivedStructuredFinalResult===true;
+      const stoppedAfterOperations=rec?.state==='rejected'&&s.goalMode&&proof.fileOperations?.length>0;
+      if(stoppedAfterOperations&&route.role==='reviewer'&&proof.workspaceStageStop==='format-limit'&&r.reason==='独立レビュー：完了本文を確認できず、この工程を停止しました。'){
+        const read=proof.fileOperations.find(op=>op.action==='read'&&op.complete);
+        displayReason=(read?'独立レビュー担当は '+read.path+' を最後まで読み取りました。':'独立レビュー担当はフォルダを確認しました。')+'最後の完了報告が旧版の書式に合わず、各条件の判定を記録する前に停止しました。';
+      }
+      if(stoppedAfterOperations&&displayReason==='ゴールの工程を確認できません。操作記録を確認してください。'){
+        const ops=proof.fileOperations;
+        const wrote=ops.some(op=>['created','updated','directory-created','write-requested','mkdir-requested'].includes(op.action));
+        displayReason=labels[route.role]+'がフォルダ操作を'+ops.length+'件記録した後、完了報告の前に停止しました。'+(wrote?'変更内容は操作記録を確認してください。':'書き込みの記録はありません。')+'この実行では最後の停止理由は記録されていません。';
+      }
+      return {...route,...(route.role==='reviewer'&&rec?.state==='sending'&&proof.goalReviewCorrection?{reviewCorrecting:true}:{}),...(proof.partialHandoff===true?{partialHandoff:true}:{}),...(stoppedAfterOperations?{stoppedAfterOperations:true}:{}),state:rec?.state??'waiting',...(rec?.iteration?{iteration:rec.iteration}:{}),
+        ...(rec?.output!=null?{output:rec.output}:{}),...(proof.providerCallIntents?{providerCallIntents:proof.providerCallIntents}:{}),
+        ...(historicalPlanFailure||proof.goalReplyError?{replyRejected:true}:{})};
+    }
+    const dispositionsByRef=s.stageFileActions?dispositions(r.project):new Map();
+    const stages=[...s.routes.map(route=>stageView(route,saved.find(x=>x.iteration===0&&x.role===route.role))),...saved.filter(x=>x.iteration>0).map(rec=>stageView(s.routes.find(route=>route.role===rec.role),rec))];
+    const lastAttempt=saved.at(-1);
+    const lastReviewer=lastAttempt?.role==='reviewer'?lastAttempt:null;
+    const lastManifest=s.cleanupManifestVersion===1&&lastReviewer
+      ? (JSON.parse(lastReviewer.proof??'{}').fileOperations??[]).findLast(op=>op.action==='cleanup-files-final')?.manifest
+      : null;
+    const observedPaths=s.cleanupManifestVersion===1?successfulCleanupPaths(id):[];
+    return {id,projectId:r.project,state:r.state,createdAt:r.created,task:s.task,classification:s.classification,due:s.due,digest:hash(id+r.body),reason:displayReason,
+      ...(s.stageFileActions?{stageFileActions:s.stageFileActions}:{}),
+      ...(s.cleanupSelection?{cleanupSelection:{...(s.cleanupSelection.ignoreTemp?{ignoreTemp:true}:{}),receipts:s.cleanupSelection.receipts.map(({restoreRef,path})=>({restoreRef,path})),
+        cargoTargets:s.cleanupSelection.cargoTargets.map(({path,entries,bytes})=>({path,entries,bytes}))}}:{}),
+      ...(s.cleanupManifestVersion===1?{cleanupManifestVersion:1}:{}),
+      ...(lastManifest?{cleanupComparison:{...lastManifest,observedPathCount:observedPaths.length,observedPaths:observedPaths.slice(0,100)}}:{}),
+      ...(s.executionLeaseMs?{executionWindowMs:s.executionLeaseMs,...(r.state==='running'&&r.approval!==null?{executionExpiresAt:r.due}:{})}:{}),
+      ...(s.goalMode?{goalMode:true,goalLimits:s.goalLimits,goalProgress,...(ownerQuestion?{ownerQuestion}:{})}:{}),
+      ...(qualification?{qualification,qualificationEligible}:{}),
+      ...(s.normalPermissionId?{normalPermissionId:s.normalPermissionId,normalPermissionEligible:r.state==='draft'&&normalDraftReady(s)}:{}),
+      ...(s.routes.every(route=>route.permission)?{versionedPermissions:true,...(r.approval===null&&r.reason===revokedReason?{revoked:true}:{})}:{}),
+      ...(s.folderAccess?{folderAccess:s.folderAccess,folder:{path:s.folder.path,root:s.folder.root},fileOperations:saved.flatMap(rec=>(JSON.parse(rec.proof??'{}').fileOperations??[]).map(op=>({role:rec.role,...op,...(op.action==='trashed'&&dispositionsByRef.has(op.restoreRef)?{disposition:dispositionsByRef.get(op.restoreRef)}:{})})))}:{}),
+      stages};
+  }
+  function normalDraftReady(s){
+    try{
+      const p=project(s.projectId);if(Date.now()>=s.due||!normalContractEligible(s,p)||!workspaceReady(p,true))return false;
+      for(const route of s.routes)validateRoute(p,route,s);
+      if(s.folderAccess)trustedRun(p,s);
+      return true;
+    }catch{return false;}
+  }
+  function reserve(id,role,oldAttempt,normal=false,projectId=null,goalIteration=null){
+    const a=randomUUID();
+    c.u("insert into attempts(a,j,p,state) values(?,?,?,'reserved')",a,id,role);
+    if(goalIteration===null)c.u('insert into orch_stages(run,role,attempt) values(?,?,?)',id,role,a);
+    else c.u('insert into orch_goal_iterations(run,iteration,role,attempt) values(?,?,?,?)',id,goalIteration,role,a);
+    if(normal){
+      if(oldAttempt)requireValue(c.u('update orch_normal_lanes set a=? where a=? and run=? and project=?',a,oldAttempt,id,projectId).changes===1,'実行枠を照合できません。');
+      else c.u('insert into orch_normal_lanes(a,run,project) values(?,?,?)',a,id,projectId);
+    }else if(oldAttempt)requireValue(c.u('update slot set a=? where k=1 and a=?',a,oldAttempt).changes===1,'実行枠を照合できません。');
+    else c.u('insert into slot(k,a) values(1,?)',a);
+    return a;
+  }
+  function assertRun(id,a,contract,role){
+    const r=runRow(id);
+    requireValue(r.state==='running'&&r.contract===contract&&JSON.parse(r.body).contractDigest===hash(contract)&&r.approval===hash(id+r.body)&&
+      (normalSpec(JSON.parse(contract))?c.q('select a from orch_normal_lanes where a=? and run=? and project=?',a,id,JSON.parse(contract).projectId):c.q('select a from slot where k=1')?.a===a)&&Date.now()<r.due&&
+      c.q(`select 1 from attempts a join (select run,role,attempt from orch_stages union all select run,role,attempt from orch_goal_iterations) s on s.attempt=a.a where a.a=? and a.j=? and a.p=? and s.run=? and s.role=?`,a,id,role,id,role),
+      '承認・期限・工程の実行枠を確認できません。');
+  }
+  function plannerRecordContent(spec,output,goalPlan){
+    const heading='# 計画記録\n\n';
+    const task='## 依頼\n\n'+spec.task+'\n\n';
+    if(!spec.goalMode)return heading+task+'## 計画担当の返答\n\n'+output.trim()+'\n';
+    const criteria=goalPlan.criteria.length
+      ?goalPlan.criteria.map(item=>'- **'+item.id+'** '+item.description+'\n  - 証拠: '+item.evidence+'\n  - 必要な操作: '+(item.requiredOperations.join(', ')||'なし')+'\n').join('')
+      :'所有者の判断を待っています。\n';
+    const capabilities='\n## 計画で使う操作\n\n'+(goalPlan.capabilities.join(', ')||'なし')+'\n';
+    const owner=goalPlan.ownerDecision.needed?'\n## 所有者の判断\n\n'+goalPlan.ownerDecision.reason+'\n':'';
+    const notes=goalPlan.notes?'\n## 計画担当の補足\n\n'+goalPlan.notes+'\n':'';
+    return heading+task+'## 完了条件\n\n'+criteria+capabilities+owner+notes;
+  }
+  function hasFolder(files,record,check,parent,child){
+    let cursor=0;
+    for(let page=0;page<2048;page++){
+      check();
+      const listed=files.list(parent,{cursor,limit:100});
+      record({action:'list',path:listed.path,cursor,limit:100,next:listed.next,count:listed.entries.length});
+      if(listed.entries.some(entry=>entry.path===child&&entry.kind==='folder'))return true;
+      if(listed.next===null)return false;
+      cursor=listed.next;
+    }
+    throw new OrchestrationError('計画記録の保存先を確認できません。',409);
+  }
+  function savePlannerRecord(files,record,check,spec,id,output,goalPlan){
+    if(!hasFolder(files,record,check,'','docs')){
+      check();record({action:'mkdir-requested',path:'docs'});files.createDirectory('docs');record({action:'directory-created',path:'docs'});
+    }
+    if(!hasFolder(files,record,check,'docs','docs/lord-plans')){
+      check();record({action:'mkdir-requested',path:'docs/lord-plans'});files.createDirectory('docs/lord-plans');record({action:'directory-created',path:'docs/lord-plans'});
+    }
+    const path='docs/lord-plans/'+id+'.md',content=plannerRecordContent(spec,output,goalPlan);
+    check();record({action:'planner-record-requested',path});
+    const saved=files.applyChange({path,content,before:null});record({action:'planner-record-created',path:saved.path,digest:saved.digest});
+  }
+  async function execute(id,contract,first){
+    const spec=JSON.parse(contract),prior=[];let attempt=first,contact=false,returned=false,activeRoute=null;
+    const goalOperations=grantedGoalOperations(spec);
+    const stop=spec.executionLeaseMs?new AbortController():null;
+    if(stop)runStops.set(id,stop);
+    let receivedGoalReply=null;
+    const queue=spec.routes.map((route,index)=>({route,index,iteration:0}));
+    const qualified=spec.task===qualificationTask,callCounts=Object.fromEntries((qualified?spec.routes:[]).map(route=>[route.role,0]));
+    let predecessorAttemptId=null;
+    try{
+      for(let queueIndex=0;queueIndex<queue.length;queueIndex++){
+        const {route,index,iteration}=queue[queueIndex];
+        activeRoute=route;receivedGoalReply=null;
+        contact=false;returned=false;
+        const adapter=validateRoute(project(spec.projectId),route,spec);
+        requireValue(await available(adapter),'接続先を利用できません。');
+        const guidance=spec.goalMode&&route.role==='planner'?goalPlanPrompt({task:spec.task,grantedOperations:goalOperations}):
+          spec.goalMode&&route.role==='reviewer'?goalReviewPrompt({criteria:JSON.parse(c.q('select criteria from orch_goal_runs where run=?',id)?.criteria??'[]'),...goalObservations(id,iteration),workerOutput:goalWorkerEvidence(id,iteration)}):
+          route.role==='instructor'?'依頼と計画から、実装担当が実行できる具体的な手順、変更対象、完了条件、検証方法を作成してください。ファイルを書き換えず、実装指示を引き渡してください。':
+          route.role==='worker'&&prior.some(p=>p.role==='instructor')?'依頼と計画を確認し、previous の instructor が作った実装指示に沿って作業してください。':'依頼と前段の成果を読み、担当の成果を本文で返してください。';
+        const qualificationGuidance=qualified&&route.role==='worker'?`対象は新規ファイル ${qualificationFile} だけです。list/read/mkdir は行わず、write で before:null、content:${JSON.stringify(qualificationMarker)} を1回送った後 done を返してください。別のパス・内容は許可されません。`:
+          qualified&&route.role==='reviewer'?`list は行わず、LORD経由で ${qualificationFile} だけを読み、内容が ${JSON.stringify(qualificationMarker)} と完全一致するか確認してください。`:
+          qualified&&['planner','instructor'].includes(route.role)?'フォルダやファイルにはアクセスしません。短い手順・実装指示だけ返してください。':'';
+        const previous=iteration?prior.filter((item,i)=>prior.findLastIndex(other=>other.role===item.role)===i):prior;
+        const revision=iteration?'第'+(iteration+1)+'周です。元の完了条件を保ち、直近のレビューで未達だった項目を中心に進めてください。':'';
+        const cleanupBrief=spec.cleanupSelection?'\nこの依頼で許可された追加整理: '+JSON.stringify({receipts:spec.cleanupSelection.receipts.map(({restoreRef,path})=>({restoreRef,path})),cargoTargets:spec.cleanupSelection.cargoTargets.map(({path})=>path),ignoreTemp:!!spec.cleanupSelection.ignoreTemp})+'。対象や編集許可を追加する必要がある場合のみ所有者に確認してください。':''; 
+        let prompt='担当: '+labels[route.role]+'。'+guidance+revision+cleanupBrief+(qualificationGuidance?' '+qualificationGuidance:'')+'\n'+JSON.stringify({task:spec.task,previous});
+        const parent=process.env.LORD_ORCHESTRATION_WORK_ROOT??tmpdir();
+        requireValue(isAbsolute(parent),'作業領域を確認してください。');
+        const cwd=mkdtempSync(join(parent,'lord-role-'));
+        let output,partialWorkerHandoff=null,parsedGoalPlan,preparedReviewer,finalManifestGate;
+        try{
+          c.tx(()=>{assertRun(id,attempt,contract,route.role);validateRoute(project(spec.projectId),route,spec);
+            requireValue(c.u("update attempts set state='sending' where a=? and state='reserved'",attempt).changes===1,'試行を照合できません。');});
+          function check(){
+            assertRun(id,attempt,contract,route.role);
+            const p=project(spec.projectId);validateRoute(p,route,spec);
+            if(!qualified&&!spec.normalPermissionId)requireValue(!c.q("select 1 from sqlite_schema where name='r22_dialog_slot'"),'外部処理を確認してください。');
+            if(spec.normalPermissionId){
+              const authority=c.q('select started,digest from orch_normal_approvals where run=? and project=? and permission=? and contract=?',id,p.id,spec.normalPermissionId,contract);
+              requireValue(authority?.started===1&&authority.digest===runRow(id).approval,'通常依頼の承認記録を照合できません。');
+            }
+            if(effectiveAccess(spec,route.role)!=='none')trustedRun(p,spec);
+            if(qualified){
+              const binding={runId:id,projectId:spec.projectId,contractHash:hash(contract),digest:hash(id+JSON.stringify({type:'project-orchestration',project:spec.projectId,contractDigest:hash(contract)})),expiresAt:spec.due,stage:route.role,sequence:index,attemptId:attempt,...(index>0?{predecessorSequence:index-1,predecessorAttemptId}: {})};
+              checkOneRunGrant(c,binding);
+              const entries=qualificationDirectoryEntries(spec,p);
+              requireValue(entries.length<=1&&entries.every(name=>name===qualificationFile),'合成確認フォルダに許可外の項目があります。');
+            }
+          }
+          const record=op=>{
+            const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}');
+            if(op.action==='provider-call-intent')proof.providerCallIntents=[...(proof.providerCallIntents??[]),op];
+            else proof.fileOperations=[...(proof.fileOperations??[]),op];
+            c.u('update attempts set proof=? where a=?',JSON.stringify(proof),attempt);
+          };
+          async function invoke(input){
+            check();
+            const useWorkerDir=qualified&&route.role==='worker';
+            const dispatchCwd=useWorkerDir?workerDirectory(callCounts.worker+1):cwd;
+            if(qualified){
+              requireValue(callCounts[route.role]<qualificationLimits[route.role],'合成確認の工程別呼び出し上限に達しました。');
+              record({action:'provider-call-intent',role:route.role,sequence:index,call:callCounts[route.role]+1,limit:qualificationLimits[route.role]});
+              callCounts[route.role]++;
+            }
+            if(spec.goalMode)requireValue(c.u('update orch_goal_runs set calls=calls+1 where run=? and calls<? and state in (\'planning\',\'working\')',id,spec.goalLimits?.maxCalls??GOAL_DEFAULT_MODEL_CALLS).changes===1,'ゴールの呼び出し上限に達しました。');
+            const remaining=Math.max(1,(spec.normalPermissionId?runRow(id).due:spec.due)-Date.now());
+            const timeout=AbortSignal.timeout(spec.executionLeaseMs?remaining:Math.min(300000,remaining));
+            const signal=stop?AbortSignal.any([timeout,stop.signal]):timeout;
+            signal.throwIfAborted();
+            // Host CLI adapters report the actual handoff below. Other registered
+            // adapters retain their existing conservative dispatch treatment.
+            if(!adapter.runtimeSerialized)contact=true;
+            const diagnosticAttempt=attempt;
+            const onDiagnostic=spec.normalPermissionId&&route.role==='planner'&&route.connection==='claude'?detail=>{
+              const allowed={provider:detail.provider,event:detail.event,startedAt:detail.startedAt,localPid:detail.localPid,localOutcome:detail.localOutcome,exitCode:detail.exitCode,closeSignal:detail.closeSignal,receivedStructuredFinalResult:detail.receivedStructuredFinalResult,providerSessionId:detail.providerSessionId,providerModel:detail.providerModel,providerUsage:detail.providerUsage,providerReportedCostUsdEstimate:detail.providerReportedCostUsdEstimate,providerCostLabel:detail.providerCostLabel};
+              const safe=Object.fromEntries(Object.entries(allowed).filter(([,value])=>value!==undefined));
+              c.tx(()=>{
+                const row=c.q('select proof from attempts where a=?',diagnosticAttempt);
+                const proof=JSON.parse(row?.proof??'{}');
+                const diagnostic={...proof.claudePlannerDiagnostic,...safe,descendantClosure:'unverified'};
+                if(detail.event==='closed')diagnostic.directChildClosedAt=new Date().toISOString();
+                proof.claudePlannerDiagnostic=diagnostic;
+                c.u('update attempts set proof=? where a=?',JSON.stringify(proof),diagnosticAttempt);
+              });
+            }:undefined;
+            let timedOut;
+            try{
+              const result=await Promise.race([new Promise((_,reject)=>{
+                timedOut=()=>reject(Error('接続先が時間内に完了しませんでした。'));
+                signal.addEventListener('abort',timedOut,{once:true});
+              }),adapter.invoke(input,{cwd:dispatchCwd,signal,onBeforeContact:check,onContact:()=>{contact=true;},...(onDiagnostic?{onDiagnostic}:{}),...(useWorkerDir?{qualificationCall:callCounts.worker}:{}),...(spec.normalPermissionId&&route.role==='worker'?{normalProjectId:spec.projectId,normalWorkspaceIdentity:project(spec.projectId).normalWorkspaceIdentity}:{}),...(Object.hasOwn(route,'model')?{model:route.model}:{})})]);
+              if(typeof result==='string'&&result.trim()&&Buffer.byteLength(result)<=65536){
+                if(spec.executionLeaseMs)check();
+                contact=false;returned=true;
+              }
+              return result;
+            }finally{signal.removeEventListener('abort',timedOut);}
+          }
+          const access=effectiveAccess(spec,route.role);
+          requireValue(!(route.role==='planner'&&access==='edit')||!!spec.normalPermissionId&&!qualified&&spec.task!==oldTask,
+            '計画担当の作成・更新は通常プロジェクトの依頼でのみ使えます。',403);
+          const files=access!=='none'?trustedRun(project(spec.projectId),spec):null;
+          if(spec.cleanupManifestVersion===1&&queueIndex===0){
+            check();let manifest;
+            try{manifest=captureCleanupManifest(projectAbsolutePath(project(spec.projectId)));}
+            catch(error){
+              if(error instanceof CleanupGitError)throw new OrchestrationError('整理前のファイル別状態を記録できません。Git の状態を確認してください。');
+              throw error;
+            }
+            requireValue(manifest.complete===true,'整理前のファイル別状態を記録できません。'+cleanupManifestReason(manifest.reason)+' 今回の整理は開始していません。');
+            c.tx(()=>{
+              const frozen={receipts:spec.cleanupSelection?.receipts?.map(({restoreRef,path,restoreDigest})=>({restoreRef,path,restoreDigest}))??[],cargoTargets:spec.cleanupSelection?.cargoTargets?.map(({path,treeDigest})=>({path,treeDigest}))??[],ignoreTemp:spec.cleanupSelection?.ignoreTemp?.beforeDigest??null};
+              requireValue(c.u('insert into orch_cleanup_baselines(run,manifest,frozen,captured) values(?,?,?,?) on conflict(run) do nothing',id,JSON.stringify(manifest),JSON.stringify(frozen),Date.now()).changes===1,'整理前の記録を照合できません。');
+            });
+          }
+          const cleanupTools=spec.cleanupSelection&&access!=='none'?{
+            selection:{...(spec.cleanupSelection.ignoreTemp?{ignoreTemp:true}:{}),receipts:spec.cleanupSelection.receipts.map(({restoreRef,path})=>({restoreRef,path})),
+              cargoTargets:spec.cleanupSelection.cargoTargets.map(({path})=>({path}))},
+            status(){
+              let git={available:false};
+              try{git={available:true,...inspectCleanupGit(projectAbsolutePath(project(spec.projectId)))};}catch(error){
+                if(!(error instanceof CleanupGitError))throw error;
+              }
+              const manifest=spec.cleanupManifestVersion===1?cleanupManifestComparison(id,project(spec.projectId)):null;
+              const receiptStates=dispositions(spec.projectId);
+              const cargoStates=new Map();
+              for(const row of all('select proof from attempts where j=? order by rowid',id)){
+                for(const op of JSON.parse(row.proof??'{}').fileOperations??[]){
+                  if(op.action==='clean-cargo-requested')cargoStates.set(op.path,'pending');
+                  if(op.action==='cleaned-cargo')cargoStates.set(op.path,'cleaned');
+                }
+              }
+              const summary={receipts:spec.cleanupSelection.receipts.map(({restoreRef,path,restoreDigest})=>{
+                let present=null,entry=null;
+                try{({present,entry}=files.trashStatus({id:restoreRef,expectedPath:path,expectedDigest:restoreDigest}));}catch{/* Status reports only verified facts. */}
+                const disposition=receiptStates.get(restoreRef);
+                return {restoreRef,path,present,status:present===null?'unknown':present?'present':disposition??'missing',...(entry?{entry}: {})};
+              }),
+                cargoTargets:spec.cleanupSelection.cargoTargets.map(({path,treeDigest,entries})=>{
+                  try{
+                    const current=inspectGeneratedCargoTarget(projectAbsolutePath(project(spec.projectId)));
+                    const recorded=cargoStates.get(path);
+                    const status=recorded==='pending'?'pending':current.exists?'present':recorded??'missing';
+                    return {path,status,exists:current.exists===true,eligible:current.eligible===true,
+                      ...(current.treeDigest?{treeDigest:current.treeDigest}:{}),...(Number.isInteger(current.entries)?{entries:current.entries}:{})};
+                  }catch{return {path,exists:null,eligible:false,reason:'現在の状態を確認できません。'};}
+                }),git,...(manifest?{manifest}:{})};
+              const complete=git.available&&summary.receipts.every(item=>item.present!==null&&!['missing','pending','unknown'].includes(item.status))&&summary.cargoTargets.every(item=>['present','cleaned'].includes(item.status))&&
+                (!manifest||manifest.gate?.complete===true&&manifest.gate.unexpectedCount===0);
+              return {complete,summary,coverage:'現在の登録済み作業ツリーが対象です。サブモジュール内の差分、過去に取得していない状態、品質テストの合否は含みません。'};
+            },
+            preflightPurge(restoreRef){
+              check();
+              const selected=spec.cleanupSelection.receipts.find(item=>item.restoreRef===restoreRef);
+              requireValue(selected&&!dispositions(spec.projectId).has(restoreRef),'選択した退避記録は復元・削除済み、または照合待ちです。');
+              requireValue(files.trashStatus({id:restoreRef,expectedPath:selected.path,expectedDigest:selected.restoreDigest}).present,'退避内容が変わりました。');
+
+            },
+            ignoreTemp(){
+              check();requireValue(route.role==='worker'&&access==='edit'&&spec.cleanupSelection.ignoreTemp,'この依頼では無視規則を変更できません。',403);
+              return appendTempIgnoreRule(projectAbsolutePath(project(spec.projectId)),{beforeDigest:spec.cleanupSelection.ignoreTemp.beforeDigest,authorize:true});
+            },
+            purgeReceipt(restoreRef){
+              requireValue(route.role==='worker'&&access==='edit'&&route.permission.operations.includes(workspaceOperationLabels.delete),'完全削除の許可を確認してください。',403);
+              const selected=spec.cleanupSelection.receipts.find(item=>item.restoreRef===restoreRef);
+              requireValue(selected,'選択されていない退避記録です。',403);
+              return files.purgeTrash({id:selected.restoreRef,expectedPath:selected.path,expectedDigest:selected.restoreDigest});
+            },
+            async cleanCargoTarget(target){
+              requireValue(route.role==='worker'&&access==='edit'&&route.permission.operations.includes(workspaceOperationLabels.delete),'完全削除の許可を確認してください。',403);
+              const selected=spec.cleanupSelection.cargoTargets.find(item=>item.path===target);
+              requireValue(selected,'選択されていない Cargo 生成物です。',403);
+              const current=inspectGeneratedCargoTarget(projectAbsolutePath(project(spec.projectId)));
+              requireValue(current.path===selected.path&&current.eligible===true&&current.treeDigest===selected.treeDigest,
+                'Cargo の生成物が承認後に変わったか、削除条件を満たしていません。',409);
+              const result=await deleteGeneratedCargoTarget(projectAbsolutePath(project(spec.projectId)),{before:current.token,authorize:check});
+              requireValue(result.path===selected.path&&result.treeDigest===selected.treeDigest,'Cargo 生成物の削除結果を確認できません。');
+              return result;
+            }
+          }:undefined;
+          if(spec.cleanupManifestVersion===1&&route.role==='reviewer'&&cleanupTools){
+            const report=cleanupTools.status(),comparison=report.summary?.manifest?.comparison;
+            const manifest=comparison;
+            const reviewSummary={git:report.summary?.git,receipts:report.summary?.receipts,cargoTargets:report.summary?.cargoTargets,manifest};
+            record({action:'cleanup-status',path:'scope',digest:hash(JSON.stringify(report)),complete:report.complete===true,automatic:true,...(manifest?{manifest}: {})});
+            prompt='担当: '+labels[route.role]+'。'+goalReviewPrompt({criteria:JSON.parse(c.q('select criteria from orch_goal_runs where run=?',id)?.criteria??'[]'),...goalObservations(id,iteration),workerOutput:goalWorkerEvidence(id,iteration)})+revision+cleanupBrief+'\n整理前後と現在の確認結果: '+JSON.stringify(reviewSummary)+'\n'+JSON.stringify({task:spec.task,previous});
+          }
+          let qualificationViolation=false,successfulReads=0;
+          const boundedFiles=qualified&&access!=='none'?{
+            list(){qualificationViolation=true;throw new TrustedProjectFileError('一覧取得は許可されていません。');},
+            read(file){if(route.role!=='reviewer'||file!==qualificationFile||successfulReads>=1){qualificationViolation=true;throw new TrustedProjectFileError('許可された合成ファイル以外は読み取れません。');}const result=files.read(file);if(result.content!==qualificationMarker||result.digest!==hash(qualificationMarker)){qualificationViolation=true;throw new TrustedProjectFileError('合成マーカーファイルの内容が一致しません。');}successfulReads++;return result;},
+            applyChange(change){if(route.role!=='worker'||change.path!==qualificationFile||change.before!==null||change.content!==qualificationMarker){qualificationViolation=true;throw new TrustedProjectFileError('許可された合成マーカーファイルの新規作成だけが可能です。');}return files.applyChange(change);},
+            createDirectory(){qualificationViolation=true;throw new TrustedProjectFileError('フォルダ作成は許可されていません。');}
+          }:files;
+          // Divide remaining calls among this round's outstanding roles. Give the
+          // implementer more room for evidence gathering and writing the deliverable.
+          let turnBudget;
+          if(spec.goalMode&&access!=='none'){
+            const remaining=spec.goalLimits.maxCalls-c.q('select calls from orch_goal_runs where run=?',id).calls;
+            requireValue(remaining>0,'ゴールの呼び出し上限に達しました。');
+            const weight=r=>r.role==='worker'?2:1;
+            const totalWeight=spec.routes.slice(index).reduce((sum,r)=>sum+weight(r),0);
+            turnBudget=Math.max(1,Math.ceil(remaining*weight(route)/totalWeight));
+          }
+          try{
+            output=access!=='none'?await workspaceStage({turnBudget,prompt,role:route.role,mode:access,files:boundedFiles,cleanupTools,operationInventory:spec.cleanupManifestVersion===1,invoke,check,record,permission:route.permission,strictActions:!!spec.goalMode}):await invoke(prompt);
+          }catch(error){
+            const canHandOff=spec.goalMode&&route.role==='worker'&&!contact&&error instanceof WorkspaceStageError&&
+              ['turn-budget-exhausted','format-limit'].includes(error.code);
+            if(!canHandOff)throw error;
+            check();
+            const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}');
+            const changes=(proof.fileOperations??[]).filter(operation=>['created','updated','directory-created','moved','renamed','trashed','deleted'].includes(operation.action)&&typeof operation.path==='string');
+            if(changes.length===0)throw error;
+            const paths=[...new Set(changes.map(operation=>operation.path))];
+            partialWorkerHandoff={reason:error.code,paths,operationCount:(proof.fileOperations??[]).length};
+            output=['実装担当の完了報告はありません。工程の配分内で記録された変更を独立レビューに引き継ぎます。',
+              ...paths.map(path=>'・'+path),'各完了条件は、レビュー担当が実物を確認して判定してください。'].join('\n');
+          }
+          if(qualified){
+            requireValue(!qualificationViolation,'合成確認で許可外のフォルダ操作が要求されました。');
+            const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}'),ops=proof.fileOperations??[],calls=proof.providerCallIntents??[];
+            requireValue(calls.length===callCounts[route.role]&&calls.length>=1&&calls.length<=qualificationLimits[route.role]&&calls.every((item,i)=>item.role===route.role&&item.sequence===index&&item.call===i+1&&item.limit===qualificationLimits[route.role]),'合成確認の呼び出し監査が一致しません。');
+            if(route.role==='worker')requireValue(match(ops,[{action:'write-requested',path:qualificationFile,before:null},{action:'created',path:qualificationFile,digest:hash(qualificationMarker)}]),'合成マーカーファイルの作成記録が一致しません。');
+            if(route.role==='reviewer')requireValue(successfulReads===1&&ops.length===1&&ops[0].action==='read'&&ops[0].path===qualificationFile&&ops[0].digest===hash(qualificationMarker),'合成マーカーファイルの読み取り記録が一致しません。');
+          }
+          requireValue(typeof output==='string'&&output.trim()&&Buffer.byteLength(output)<=32768,'接続先の出力を確認できません。');
+          if(spec.goalMode&&route.role==='planner'){
+            receivedGoalReply={attempt,output,iteration};
+            try{
+              parsedGoalPlan=parseGoalPlan(output,{grantedOperations:goalOperations});
+            }catch(error){
+              // A contradictory evidence requirement is safe to repair in the
+              // planning stage.  The retry goes through the same adapter,
+              // approval, deadline, and call counter.  It has no workspace
+              // tools, so no downstream work or file mutation can occur until
+              // a corrected plan is validated.
+              if(!(error instanceof GoalLoopError)||error.code!=='invalid-criteria')throw error;
+              const rejectedOutput=output;
+              output=await invoke(goalPlanCorrectionPrompt({task:spec.task,grantedOperations:goalOperations,error,previousReply:rejectedOutput}));
+              requireValue(typeof output==='string'&&output.trim()&&Buffer.byteLength(output)<=32768,'接続先の訂正計画を確認できません。');
+              receivedGoalReply={attempt,output,iteration};
+              parsedGoalPlan=parseGoalPlan(output,{grantedOperations:goalOperations});
+              const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}');
+              proof.goalPlanCorrection={code:error.code,reason:error.message,rejectedOutputDigest:hash(rejectedOutput),correctedOutputDigest:hash(output)};
+              c.u('update attempts set proof=? where a=?',JSON.stringify(proof),attempt);
+            }
+            if(!parsedGoalPlan.ownerDecision.needed&&parsedGoalPlan.criteria.some(item=>['read','list'].includes(item.evidence))&&
+              !spec.routes.find(item=>item.role==='reviewer')?.permission.operations.includes(workspaceOperationLabels.read)){
+              throw new GoalLoopError('review-read-required','ファイルの達成判定にはレビュー担当の読み取り許可が必要です。工程ごとの権限を確認してください。');
+            }
+            if(access==='edit'&&!qualified)savePlannerRecord(files,record,check,spec,id,output,parsedGoalPlan);
+          }
+          if(!spec.goalMode&&route.role==='planner'&&access==='edit'&&!qualified)savePlannerRecord(files,record,check,spec,id,output);
+          if(spec.goalMode&&route.role==='reviewer'){
+            const goal=c.q('select criteria from orch_goal_runs where run=?',id);
+            requireValue(goal,'ゴールの完了条件を確認できません。');
+            const criteria=JSON.parse(goal.criteria),initialReviewerOutput=output;
+            receivedGoalReply={attempt,output:initialReviewerOutput,iteration};
+            c.tx(()=>{
+              const table=iteration===0?'orch_stages':'orch_goal_iterations';
+              c.u('update '+table+' set output=? where run=? and attempt=? and output is null',initialReviewerOutput,id,attempt);
+              const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}');
+              proof.goalReviewInitial={digest:hash(initialReviewerOutput)};
+              c.u('update attempts set proof=? where a=?',JSON.stringify(proof),attempt);
+            });
+            let observed=goalObservations(id,iteration),review;
+            try{
+              review=parseGoalReview(initialReviewerOutput,{criteria,...observed,workerOutput:goalWorkerEvidence(id,iteration)});
+            }catch(error){
+              const correctable=error instanceof GoalLoopError&&['invalid-json','invalid-review','missing-evidence','missing-cause','invalid-evidence'].includes(error.code);
+              if(!correctable)throw error;
+              // A malformed criterion must never discard a reviewer's owner-decision request.
+              let envelope;
+              try{envelope=JSON.parse(initialReviewerOutput.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i,'$1'));}catch{/* A text-only format error may be corrected. */}
+              if(envelope?.ownerDecision!==undefined&&envelope.ownerDecision?.needed!==false)throw error;
+              const remaining=(spec.goalLimits?.maxCalls??GOAL_DEFAULT_MODEL_CALLS)-c.q('select calls from orch_goal_runs where run=?',id).calls;
+              if(remaining<=0)throw error;
+              const references=[...observed.observedReads.map(({path})=>({kind:'read',path,observed:true})),...observed.observedLists.map(({path})=>({kind:'list',path,observed:true})),...observed.observedCleanup.map(({path})=>({kind:'cleanup',path,observed:true})),...(goalWorkerEvidence(id,iteration)?[{kind:'worker-output',role:'worker',observed:true}]:[])];
+              c.tx(()=>{
+                const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}');
+                proof.goalReviewCorrection={state:'started',code:error.code,reason:error.message,initialDigest:hash(initialReviewerOutput)};
+                c.u('update attempts set proof=? where a=?',JSON.stringify(proof),attempt);
+              });
+              const prompt=goalReviewCorrectionPrompt({criteria,error,previousReply:initialReviewerOutput,observations:references});
+              const correction=access==='read'
+                ? await workspaceStage({turnBudget:Math.min(3,remaining),prompt,role:'reviewer',mode:'read',files:boundedFiles,cleanupTools,reviewReferences:references,correctingReview:true,invoke,check,record,permission:route.permission,strictActions:true})
+                : await invoke(prompt);
+              requireValue(typeof correction==='string'&&correction.trim()&&Buffer.byteLength(correction)<=32768,'接続先の訂正レビューを確認できません。');
+              observed=goalObservations(id,iteration);
+              review=parseGoalReview(correction,{criteria,...observed,workerOutput:goalWorkerEvidence(id,iteration)});
+              output=correction;receivedGoalReply={attempt,output,iteration};
+            }
+            preparedReviewer=review;
+          }
+        }finally{rmSync(cwd,{recursive:true,force:true});}
+        if(spec.goalMode&&route.role==='reviewer'&&spec.cleanupManifestVersion===1){
+          assertRun(id,attempt,contract,route.role);
+          const current=project(spec.projectId);
+          validateRoute(current,route,spec);
+          trustedRun(current,spec);
+          const manifestReport=cleanupManifestComparison(id,current),comparison=manifestReport.comparison;
+          finalManifestGate=manifestReport.gate;
+          const manifest=comparison;
+          c.tx(()=>{
+            const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}');
+            proof.fileOperations=[...(proof.fileOperations??[]),{action:'cleanup-files-final',path:'scope',digest:hash(JSON.stringify(manifest)),complete:comparison.complete===true&&manifest.unexpectedCount===0,manifest}];
+            c.u('update attempts set proof=? where a=?',JSON.stringify(proof),attempt);
+          });
+        }
+      c.tx(()=>{
+          assertRun(id,attempt,contract,route.role);
+          const currentProject=project(spec.projectId);validateRoute(currentProject,route,spec);
+          if(effectiveAccess(spec,route.role)!=='none')trustedRun(currentProject,spec);
+          if(qualified&&index===spec.routes.length-1){
+            const names=qualificationDirectoryEntries(spec,currentProject);
+            requireValue(names.length===1&&names[0]===qualificationFile,'合成確認フォルダの最終内容が一致しません。');
+            const file=trustedRun(currentProject,spec).read(qualificationFile);
+            requireValue(file.content===qualificationMarker&&file.digest===hash(qualificationMarker),'合成マーカーファイルの最終内容が一致しません。');
+          }
+          if(spec.goalMode&&route.role==='reviewer')receivedGoalReply={attempt,output,iteration};
+          const attemptProof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}');
+          if(preparedReviewer&&attemptProof.goalReviewCorrection?.state==='started'){
+            attemptProof.goalReviewCorrection={...attemptProof.goalReviewCorrection,state:'accepted',correctedDigest:hash(output)};
+          }
+          if(partialWorkerHandoff){
+            attemptProof.partialHandoff=true;
+            attemptProof.partialWorkerHandoff=partialWorkerHandoff;
+          }
+          requireValue(c.u("update attempts set state='verified',proof=? where a=? and state='sending'",JSON.stringify({...attemptProof,outputDigest:hash(output)}),attempt).changes===1,'試行を照合できません。');
+          if(iteration===0)c.u('update orch_stages set output=? where attempt=?',output,attempt);
+          else c.u('update orch_goal_iterations set output=? where attempt=?',output,attempt);
+          if(spec.goalMode&&route.role==='planner'){
+            const plan=parsedGoalPlan;
+            c.u("update orch_goal_runs set criteria=?,capabilities=?,state='working' where run=?",JSON.stringify(plan.criteria),JSON.stringify(plan.capabilities),id);
+            if(plan.ownerDecision.needed){
+              requireValue(c.u('delete from orch_normal_lanes where a=? and run=? and project=?',attempt,id,spec.projectId).changes===1,'実行枠を照合できません。');
+              c.u("update orch_goal_runs set state='held' where run=?",id);
+              c.u("update jobs set state='held' where id=?",id);c.u('update orch_runs set reason=? where id=?',plan.ownerDecision.reason,id);
+              queue.length=queueIndex+1;
+              return;
+            }
+          }
+          const finalReviewer=route.role==='reviewer';
+          if(finalReviewer&&spec.goalMode){
+            const review=preparedReviewer;
+            const goal=c.q('select iteration,calls,stalled,causes,review from orch_goal_runs where run=?',id);
+            let next=nextGoalDecision({review,...(goal.review?{previousReview:JSON.parse(goal.review)}:{}),iteration:goal.iteration+1,stalledCauses:JSON.parse(goal.causes),continueUnmet:!!spec.cleanupSelection,modelCalls:goal.calls,maxIterations:spec.goalLimits?.maxRounds??GOAL_MAX_ITERATIONS,maxModelCalls:spec.goalLimits?.maxCalls??GOAL_DEFAULT_MODEL_CALLS});
+            if(spec.cleanupManifestVersion===1&&(finalManifestGate?.complete!==true||(finalManifestGate.unexpectedCount??0)>0)){
+              next={state:'held',reason:finalManifestGate?.unexpectedCount ? '操作対象外のファイルが'+finalManifestGate.unexpectedCount+'件変わりました。実行詳細で整理前後の照合を確認してください。' : '整理前後のファイル別照合を完了できません。操作記録を確認してください。',stalledCauses:JSON.parse(goal.causes)};
+            }
+            const causeCount=Math.min(3,next.stalledCauses.filter(cause=>cause===next.stalledCauses.at(-1)).length);
+            c.u('update orch_goal_runs set iteration=?,stalled=?,causes=?,review=?,state=? where run=?',goal.iteration+1,causeCount,JSON.stringify(next.stalledCauses),JSON.stringify(review),next.state==='continue'?'working':next.state,id);
+            if(next.state==='completed'){
+              c.u('delete from orch_normal_lanes where a=? and run=? and project=?',attempt,id,spec.projectId);c.u("update jobs set state='completed' where id=?",id);
+              queue.length=queueIndex+1;
+            }else if(next.state==='held'){
+              c.u('delete from orch_normal_lanes where a=? and run=? and project=?',attempt,id,spec.projectId);c.u("update jobs set state='held' where id=?",id);c.u('update orch_runs set reason=? where id=?',next.reason,id);
+              queue.length=queueIndex+1;
+            }else{
+              const nextIteration=goal.iteration+1;
+              attempt=reserve(id,'instructor',attempt,true,spec.projectId,nextIteration);
+              queue.push(...spec.routes.filter(r=>r.role!=='planner').map((nextRoute,nextIndex)=>({route:nextRoute,index:nextIndex+1,iteration:nextIteration})));
+            }
+          }else if(index===spec.routes.length-1){
+            if(normalSpec(spec))c.u('delete from orch_normal_lanes where a=? and run=? and project=?',attempt,id,spec.projectId);else c.u('delete from slot where k=1 and a=?',attempt);
+            c.u("update jobs set state='completed' where id=?",id);}
+          else{
+            if(qualified)checkOneRunGrant(c,{runId:id,projectId:spec.projectId,contractHash:hash(contract),digest:hash(id+JSON.stringify({type:'project-orchestration',project:spec.projectId,contractDigest:hash(contract)})),expiresAt:spec.due,stage:spec.routes[index+1].role,sequence:index+1,predecessorSequence:index,predecessorAttemptId:attempt,transition:true});
+            predecessorAttemptId=attempt;attempt=reserve(id,spec.routes[index+1].role,attempt,normalSpec(spec),spec.projectId,iteration||null);
+          }
+        });
+        prior.push({role:route.role,output});
+      }
+    }catch(error){
+      c.tx(()=>{const current=runRow(id);if(current.state!=='running')return;const revoked=current.approval===null&&current.reason===revokedReason;
+        const diagnostic=activeRoute?.role==='planner'&&activeRoute.connection==='claude'&&spec.normalPermissionId?JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}').claudePlannerDiagnostic:null;
+        const message=revoked?revokedReason:diagnostic?.localOutcome==='timeout'?'Claude計画の実行が時間切れになりました。結果を照合できないため実行枠を保持しています。診断情報を確認してください。':contact?'送信後の結果を確定できません。実行枠を保持しました。':error instanceof WorkspaceStageError?labels[activeRoute.role]+'：'+error.message:spec.goalMode?(error instanceof GoalLoopError||error instanceof OrchestrationError?error.message:'ゴールの工程を確認できません。操作記録を確認してください。'):spec.folderAccess?'フォルダ操作または次の工程を続けられませんでした。操作記録を確認してください。':'送信前に接続・許可・期限を確認してください。';
+        const attemptState=contact?'unknown':(qualified||spec.normalPermissionId)?'rejected':returned?'collected':'rejected';
+        const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}');
+        if(error instanceof GoalLoopError&&receivedGoalReply?.attempt===attempt&&!contact){
+          const table=receivedGoalReply.iteration===0?'orch_stages':'orch_goal_iterations';
+          c.u('update '+table+' set output=? where run=? and attempt=? and output is null',receivedGoalReply.output,id,attempt);
+          proof.goalReplyError=error.code;
+        }
+        if(spec.goalMode)c.u("update orch_goal_runs set state='held' where run=?",id);
+        if(spec.goalMode&&!contact&&error instanceof WorkspaceStageError)proof.workspaceStageStop=error.code;
+        if(qualified)proof.qualificationFailure=message;
+        c.u("update attempts set state=?,proof=? where a=? and state in ('reserved','sending')",attemptState,JSON.stringify(proof),attempt);
+        if(!contact){if(normalSpec(spec))c.u('delete from orch_normal_lanes where a=? and run=? and project=?',attempt,id,spec.projectId);else c.u('delete from slot where k=1 and a=?',attempt);}
+        c.u("update jobs set state='held' where id=? and state='running'",id);c.u('update orch_runs set reason=? where id=?',message,id);
+      });
+    }finally{runStops.delete(id);if(spec.normalPermissionId)cleanDisabledWorkspace(spec.projectId);}
+  }
+  async function approve(id,b){
+    requireValue(exact(b,['digest']),'承認する版を指定してください。',400);
+    const draft=runRow(id),spec=JSON.parse(draft.contract),p=project(draft.project);
+    const qualified=spec.task===qualificationTask;
+    if(qualified)workerDirectory(0);
+    if(qualified){try{assertQualificationSpec(spec);}catch{throw new OrchestrationError('この合成確認の対象設定が一致しません。',403);}}
+    for(const s of spec.routes)requireValue(await available(validateRoute(p,s,spec)),'利用できない接続先があります。接続設定を確認してください。',503);
+    const a=c.tx(()=>{
+      const r=runRow(id);
+      if(spec.routes.some(route=>effectiveAccess(spec,route.role)!=='none')){
+        if(qualified)requireValue(qualificationDirectoryEntries(spec,project(r.project)).length===0,'合成確認フォルダは承認時にも空である必要があります。',409);
+      }
+      requireValue(r.state==='draft'&&Date.now()<r.due&&hash(id+r.body)===b.digest&&JSON.parse(r.body).contractDigest===hash(r.contract),'計画の版・期限・承認状態を確認してください。');
+      for(const s of spec.routes)validateRoute(project(r.project),s,spec);
+      if(qualified){
+        requireValue(isEligible(c,id)===true,'この合成確認の承認枠は未発行か、既に使用されています。',403);
+      }else if(spec.normalPermissionId){
+        requireValue(normalContractEligible(spec,project(r.project))&&workspaceReady(project(r.project),true),'このプロジェクトの通常利用を確認してください。');
+      }else{
+        if(isNormalPreset(spec.routes))throw new OrchestrationError('通常利用を有効にして、承認内容を作り直してください。',403);
+        requireValue(!c.q("select 1 from sqlite_schema where name='r22_dialog_slot'"),'外部処理の保護設定により、新しい実行を開始できません。システム管理で状態を確認してください。');
+      }
+      if(spec.normalPermissionId){
+        requireValue(!c.q('select a from slot'),'別の保護された実行が実行枠を使用しています。');normalLaneAvailable(spec);
+      }else requireValue(!c.q('select a from slot')&&!c.q("select 1 from jobs where state in ('running','approved')")&&!c.q('select 1 from orch_normal_lanes'),'別の作業が実行枠を使用しています。');
+      const qualificationBinding=qualified?bindingForArmed(c,id):null;
+      const approvedAt=Date.now(),executionDue=spec.executionLeaseMs?approvedAt+spec.executionLeaseMs:r.due;
+      requireValue(executionDue>Date.now(),'実行期限が切れています。新しい依頼を作成してください。');
+      c.u("update jobs set state='running',due=?,approval=?,approvedAt=?,approver='paired-web-owner' where id=?",executionDue,b.digest,approvedAt,id);
+      if(qualified){
+        consumeOneRunGrant(c,qualificationBinding);
+      }
+      if(spec.normalPermissionId)c.u('insert into orch_normal_approvals(run,project,permission,contract,digest) values(?,?,?,?,?)',id,r.project,spec.normalPermissionId,r.contract,b.digest);
+      if(spec.goalMode)c.u("insert into orch_goal_runs(run,criteria,capabilities,state) values(?,?,?,'planning')",id,'[]','[]');
+      return reserve(id,spec.routes[0].role,null,normalSpec(spec),r.project);
+    });
+    setImmediate(()=>{void execute(id,draft.contract,a).catch(()=>{/* Leave the persisted slot intact on database failure. */});});
+    return {accepted:true};
+  }
+  function restoreFile(id,b){
+    requireValue(exact(b,['restoreRef'])&&typeof b.restoreRef==='string'&&/^[0-9a-f-]{36}$/i.test(b.restoreRef),'復元対象が正しくありません。',400);
+    return c.tx(()=>{
+      const r=runRow(id),spec=JSON.parse(r.contract);
+      requireValue(spec.normalPermissionId&&spec.stageFileActions&&spec.folder&&['completed','held'].includes(r.state),'対象の依頼を確認してください。');
+      requireValue(!c.q('select 1 from slot')&&!c.q('select 1 from orch_normal_lanes')&&!c.q("select 1 from jobs where state in ('approved','running')"),'復元は実行枠が空いてから行えます。');
+      const attempts=all('select a,p,proof from attempts where j=?',id);
+      let item,attempt,proof;
+      for(const row of attempts){
+        const saved=JSON.parse(row.proof??'{}');
+        const match=saved.fileOperations?.find(op=>op.action==='trashed'&&op.restoreRef===b.restoreRef);
+        if(match){item=match;attempt=row;proof=saved;break;}
+      }
+      requireValue(item&&spec.stageFileActions[attempt.p]?.includes('trash'),'この依頼の退避記録がありません。',404);
+      if(item.restored)return {restored:true,path:item.path};
+      requireValue(!dispositions(r.project).has(b.restoreRef),'完全削除済み、または削除結果の確認が必要な項目です。');
+      const files=trustedRun(project(r.project),spec);
+      requireValue(typeof item.restoreDigest==='string'&&/^[a-f0-9]{64}$/.test(item.restoreDigest),'退避時の確認記録がありません。');
+      const result=files.restore({id:b.restoreRef,expectedPath:item.path,expectedDigest:item.restoreDigest});
+      requireValue(result?.path===item.path,'復元の結果と退避記録が一致しません。');
+      item.restored=true;
+      proof.fileOperations.push({action:'restored',restoreRef:b.restoreRef,path:item.path,at:Date.now()});
+      requireValue(c.u('update attempts set proof=? where j=? and a=?',JSON.stringify(proof),id,attempt.a).changes===1,'復元記録を確認できません。');
+      return {restored:true,path:item.path};
+    });
+  }
+  function revoke(id,b){
+    requireValue(exact(b,['digest'])&&typeof b.digest==='string','取り消す版を指定してください。',400);
+    const result=revokeStageRun(c,id,b.digest,requireValue);
+    runStops.get(id)?.abort(Error(revokedReason));
+    return result;
+  }
+  function recoverInterrupted(){
+    if(!prepared())return;
+    c.tx(()=>{for(const {id,reason:existingReason} of all("select r.id,r.reason from orch_runs r join jobs j using(id) where j.state='running'")){
+      const sent=!!c.q("select 1 from attempts where j=? and state='sending'",id);
+      c.u("update orch_goal_runs set state='held' where run=?",id);
+      const unstarted=c.q("select s.a from slot s join attempts a on a.a=s.a where a.j=? and a.state='reserved'",id);
+      const normalUnstarted=c.q("select l.a from orch_normal_lanes l join attempts a on a.a=l.a where a.j=? and a.state='reserved'",id);
+      c.u("update attempts set state='rejected' where j=? and state='reserved'",id);
+      if(unstarted)c.u('delete from slot where k=1 and a=?',unstarted.a);
+      if(normalUnstarted)c.u('delete from orch_normal_lanes where a=? and run=?',normalUnstarted.a,id);
+      c.u("update attempts set state='unknown' where j=? and state='sending'",id);
+      c.u("update jobs set state='held' where id=?",id);c.u('update orch_runs set reason=? where id=?',existingReason===revokedReason?revokedReason:sent?'LORDの終了で中断しました。外部結果と実行枠を保守担当者が確認してください。':'次の工程の送信前にLORDが終了しました。',id);
+    }});
+  }
+  return {catalog,listFolders:path=>folders.list(path),cleanupOptions,registerConnection,registerProject,setFolder,setAccessDefaults,setRouting,setModels,setNormalPermission,parallelStatus,setParallelLimit,prepare,list,listPage,view,approve,revoke,restoreFile,recoverInterrupted};
+}

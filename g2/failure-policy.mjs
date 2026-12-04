@@ -1,0 +1,25 @@
+// Offline decision model. No dispatch, billing, slot update or live DB connection.
+import assert from 'node:assert/strict';
+const member=(x,allowed)=>assert.ok(allowed.includes(x),'missing/unknown policy input');
+export function decide(contract, f){
+ const tasks=new Map(contract.tasks.map(t=>[t.id,t]));assert.equal(tasks.size,contract.tasks.length);const t=tasks.get(f.task);assert.ok(t);
+ for(const v of tasks.values()){member(v.rank,['CRITICAL','REQUIRED','OPTIONAL','ADVISORY']);member(v.kind,['execution','local-review']);assert.ok(Array.isArray(v.needs)&&v.needs.every(n=>tasks.has(n))&&Array.isArray(v.resources));}
+ for(const k of ['retryLimit','repairLimit','attemptLimit'])assert.ok(Number.isSafeInteger(contract[k])&&contract[k]>=0);for(const k of ['retries','repairs','attempts'])assert.ok(Number.isSafeInteger(f[k])&&f[k]>=0);
+ member(f.cause,['transient','implementation','design','plan','contract','unsafe','unrecoverable']);member(f.local,['ended','unknown','active']);member(f.external,['ended','none','unknown','active']);member(f.effects,['clear','unknown','present']);member(f.money,['bounded','unknown','violation']);member(f.usage,['measured','unobserved']);member(f.area,['closed','unknown']);for(let k of ['timeAvailable','quotaAvailable','recoverable'])assert.equal(typeof f[k],'boolean');assert.ok(Array.isArray(f.passed)&&!f.passed.includes(t.id)&&f.passed.every(n=>tasks.has(n)));
+ member(f.scope,['listed','global','unknown']);const quarantine=[];if(f.scope!=='listed')quarantine.push('unbounded-impact');if(f.local!=='ended')quarantine.push('local-owner');if(f.area!=='closed')quarantine.push('workspace');if(!['ended','none'].includes(f.external))quarantine.push('external-execution');if(f.effects!=='clear')quarantine.push('external-effects');if(f.money!=='bounded')quarantine.push('funding');
+ const impacted=new Set([t.id]);let changed=true;while(changed){changed=false;for(const v of tasks.values())if(!impacted.has(v.id)&&v.needs.some(n=>impacted.has(n))){impacted.add(v.id);changed=true}}
+ const shared=quarantine.length?t.resources:[];const eligible=contract.tasks.filter(v=>f.scope==='listed'&&!impacted.has(v.id)&&!f.passed.includes(v.id)&&v.needs.every(n=>f.passed.includes(n))&&!v.resources.some(r=>shared.includes(r))&&(!quarantine.length||v.kind==='local-review')).map(v=>v.id);
+ const available=f.timeAvailable&&f.quotaAvailable&&f.attempts<contract.attemptLimit;let action,stage=null;
+ if(f.scope!=='listed'||f.cause==='contract'||f.cause==='unsafe'||t.rank==='CRITICAL'||f.money!=='bounded')action='ESCALATE';
+ else if(quarantine.length)action=['OPTIONAL','ADVISORY'].includes(t.rank)&&eligible.length?'CONTINUE':'ESCALATE';
+ else if(f.cause==='transient'&&f.recoverable&&available&&f.retries<contract.retryLimit)action='RETRY';
+ else if(['implementation','design','plan'].includes(f.cause)&&f.recoverable&&available&&f.repairs<contract.repairLimit&&['REQUIRED','CRITICAL'].includes(t.rank)){action='REWORK';stage=f.cause}
+ else if(['OPTIONAL','ADVISORY'].includes(t.rank))action='CONTINUE';else action='ABORT';
+ if(!contract.allowed.includes(action))action='ESCALATE';if(action!=='REWORK')stage=null;
+ const unresolved=contract.acceptance.filter(a=>!f.passed.includes(a.task)||impacted.has(a.task)).map(a=>a.id);
+ return {action,stage,taskStatus:'failed',project:{ESCALATE:'held',ABORT:'ended-incomplete',CONTINUE:'continuing',REWORK:'reworking',RETRY:'retry-pending'}[action],quarantine,quarantinedResources:shared,resourceDisposition:{local:f.local==='ended'?'release-confirmed':'retain',workspace:f.area==='closed'?'release-confirmed':'retain',singleSlot:quarantine.length?'retain':'release-confirmed'},external:f.external,effects:f.effects,money:f.money,usage:f.usage,acceptance:'not-accepted',unresolved,deliveryAllowed:false,eligible:action==='CONTINUE'?eligible:[],escalation:action==='ESCALATE'?{to:'human-inbox',cause:f.cause,task:t.id,rank:t.rank}:null};
+}
+// Separate acceptance gate. Only independent verifier records from the approved revision are inputs.
+export function mayDeliver(contract,revision,digest,proofs){assert.ok(contract.acceptance.length);if(!contract.tasks.filter(t=>['CRITICAL','REQUIRED'].includes(t.rank)).every(t=>contract.acceptance.some(a=>a.task===t.id)))return false;return contract.acceptance.every(a=>proofs.some(p=>p.id===a.id&&p.task===a.task&&p.revision===revision&&p.digest===digest&&p.verdict==='pass'))}
+// Caller supplies a fixture DB. An incident key is immutable and scoped by the caller to a contract revision/attempt.
+export function record(db,key,contract,f){db.exec('CREATE TABLE IF NOT EXISTS failureDecision(incident TEXT PRIMARY KEY,contract TEXT NOT NULL,facts TEXT NOT NULL,result TEXT NOT NULL)');const c=JSON.stringify(contract),facts=JSON.stringify(f),result=JSON.stringify(decide(contract,f));db.prepare('INSERT INTO failureDecision VALUES(?,?,?,?) ON CONFLICT(incident) DO NOTHING').run(key,c,facts,result);let row=db.prepare('SELECT * FROM failureDecision WHERE incident=?').get(key);assert.ok(row.contract===c&&row.facts===facts,'incident revision conflict');return JSON.parse(row.result)}

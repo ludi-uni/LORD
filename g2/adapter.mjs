@@ -1,0 +1,4 @@
+import {inspect} from './policy.mjs';
+// Private stdin/stdout transport. No paths, handles, credentials or DB supplied.
+export function worker(packet,mode){inspect(packet);if(!['good','bad'].includes(mode))throw Error('mode denied');return {'convert.mjs':mode==='good'?`export const convert = csv => { const [h,...rows]=csv.trim().split('\\n').map(x=>x.split(',')); return rows.map(r=>Object.fromEntries(h.map((k,i)=>[k,r[i]]))); };`:'invalid','convert.test.mjs':`import assert from 'node:assert/strict'; import {convert} from './convert.mjs'; assert.deepEqual(convert('a,b\\n1,2'),[{a:'1',b:'2'}]);`};}
+let s='';for await(const b of process.stdin){s+=b;if(s.length>2048)throw Error('oversize')};const {p,mode,start}=JSON.parse(s);inspect(p);if(start!==undefined){if(!/^[0-9a-f-]{36}$/.test(start))throw Error('invalid attempt');console.log(JSON.stringify({type:'thread.started',thread_id:'fixture:'+start}));}else console.log(JSON.stringify(worker(p,mode)));

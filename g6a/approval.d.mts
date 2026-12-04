@@ -1,0 +1,12 @@
+export type Kind='project-execution'|'provider-qualification';
+export type Case={input:unknown,expect:unknown};
+export type Binding={kind:Kind,id:string,revision:number|null,digest:string|null,attempt?:string|null,review?:string|null,state:string|null,deadline:number|null,goal:string|null,requirements:{id:string|null,description:string|null}[]|null,scope:{path:string|null,ops:string[]}[]|null,outputs:string[]|null,tools:string[]|null,acceptance:{id:string|null,requirement:string|null,required:boolean,cases:Case[]}[]|null,routes:Record<string,string>|null,budget:number|null,maxJPY:number|null,classification:string|null,destination:string|null,externalEffects:boolean|null,draftOnly:boolean};
+export const KIND:{project:'project-execution',qualification:'provider-qualification'};
+export const MARGIN:Record<Kind,number>;
+export function projectBinding(p:unknown):Binding|null;
+export function trialBinding(t:unknown):Binding|null;
+export function changes(frozen:Binding|null,current:Binding|null):string[];
+export function acceptUntil(b:Binding|null):number|null;
+export function blockers(b:Binding|null,ctx?:{now:number,dialogOnly?:boolean,slotBusy?:boolean}):string[];
+export function payload(b:Binding):Record<string,unknown>;
+export function endpoint(b:Binding):string;

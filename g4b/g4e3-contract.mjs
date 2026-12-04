@@ -1,0 +1,3 @@
+export const vowelJob='g4e3-hydrogen-vowels-01',vowelWork='D:\\LORD-G4E3-Hydrogen-Vowels';
+export const vowelPrompt='Public synthetic task. No tools, subagents, files or browsing. Produce exactly the two code strings in the JSON schema. convert.mjs exports function convert(input): for any string return the number of ASCII vowels a,e,i,o,u ignoring case. Count repetitions. Do not count accented letters or y. Empty input returns 0. Reject non-string values by throwing. convert.test.mjs imports ./convert.mjs and tests it using node:assert/strict. No dependencies.';
+export const vowelCases=[['',{out:0}],['Apple PIE',{out:4}],['rhythm',{out:0}],['AEIOUaeiou',{out:10}],['café',{out:1}],['123!',{out:0}],[42,{rejected:true}],[null,{rejected:true}],['',null,true]];
