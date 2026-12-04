@@ -63,4 +63,6 @@ node --test @tests
 
 ソースの構成と設定は[アーキテクチャ概要](docs/ARCHITECTURE.md)、今後の開発は[ロードマップ](ROADMAP.md)を参照してください。
 
-LORD 本体の利用許諾は所有者の決定待ちです。ソース公開時はルートのライセンス表示を確認してください。shadcn/ui 由来のコードには、同梱の著作権表示と MIT 許諾文が適用されます。[第三者著作権表示](g6a/NOTICE.txt)
+LORD 本体と、依頼デスク用アイコン `lord-192.png` および `lord-512.png` は、[MIT License](LICENSE) の対象です。アイコンは LORD 用に Python と Pillow で図形を描画して作成しました。
+
+shadcn/ui 由来のコードには、同梱の著作権表示と MIT 許諾文が適用されます。[第三者著作権表示](g6a/NOTICE.txt)
