@@ -91,6 +91,13 @@ const core=normalOperation(dbCore,{registration,setup:connectionSetup({root})});
 const {loadOrchestrationFactory}=await import('./orchestration-connections.mjs');
 const {migrateOrchestration}=await import('./project-orchestration.mjs');
 migrateOrchestration(dbCore);
+const {installNormalProjectPolicy}=await import('./normal-project-policy.mjs');
+try{installNormalProjectPolicy(dbCore);}
+catch{
+  // Preserve the desk and recovery controls if there is unfinished work or an
+  // unknown guard. The catalog keeps normal execution disabled in that case.
+  console.warn('通常実行の承認設定を準備できません。実行中の依頼とデータベースの状態を確認してください。');
+}
 core.projectOrchestration=(await loadOrchestrationFactory(root))(dbCore);
 
 // Existing data folders retain their original schema. Only initialize an empty installation.

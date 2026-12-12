@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {goalSchemaSql} from './goal-schema.mjs';
+import {withoutProjectPermissionSchema} from './normal-project-policy.mjs';
 import {isWorkspaceObject,recognizedWorkspace} from './project-workspace-schema.mjs';
 
 const version=1;
@@ -50,7 +51,7 @@ const expectedGoalFingerprint=expectedFingerprint();
 
 
 export function inspectGoalSchema(db) {
-  const present=schema(db), workspace=present.filter(isWorkspaceObject);
+  const present=withoutProjectPermissionSchema(schema(db)), workspace=present.filter(isWorkspaceObject);
   const objects=recognizedWorkspace(workspace)?present.filter(object=>!isWorkspaceObject(object)):present;
   const existing=objects.filter(object=>!isGoal(object)), goal=objects.filter(isGoal);
   const legacyFingerprint=fingerprint(existing), goalFingerprint=fingerprint(goal);

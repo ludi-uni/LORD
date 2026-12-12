@@ -180,7 +180,18 @@ const canApplyExecutionPreset=(connections,classification,allowed,roles=presetRo
   const requiredModel=id==='claude'?'opus':id==='codex'?'gpt-6.2-sol':'swe-2-medium';
   return !!connection&&connection.available===true&&array(connection.classifications).includes(classification)&&allowed.includes(id)&&modelsFor(connection).includes(requiredModel);
 });
-const matchesExecutionPreset=(project,roles,models)=>Object.keys(roles).every(role=>project.roles?.[role]===roles[role]&&project.roleModels?.[role]===models[role]);
+const normalRouteReady=(project,connections)=>{
+  const stageRoles=roles.map(([role])=>role).filter(role=>Object.hasOwn(project?.roles??{},role));
+  return ['planner','worker','reviewer'].every(role=>stageRoles.includes(role))&&stageRoles.every(role=>{
+    const connection=connections.find(c=>c.id===project.roles[role]);
+    const model=project.roleModels?.[role]??defaultModel(connection);
+    return !!connection&&array(project.allowed).includes(project.roles[role])&&array(connection.classifications).includes(project.classification)&&
+      (model===null||modelsFor(connection).includes(model));
+  });
+};
+const normalWorkspaceDescription=roles=>Object.values(roles??{}).includes('devin')
+  ?'Devin を使う工程には専用の空の作業フォルダを登録します。'
+  :'各工程には LORD が作成する一時作業フォルダを使います。';
 const modelsFor=connection=>array(connection?.models).filter(model=>typeof model==='string'&&model.trim());
 const defaultModel=connection=>connection?.defaultModel??null;
 const modelLabel=(connection,model)=>{const label=connection?.modelCatalog?.labels?.[model];return label&&label!==model?`${label} (${model})`:model;};
@@ -409,7 +420,7 @@ function ProjectForm({connections,normalPermissionsReady,onCreated,onPolicyChang
   const [provider,setProvider]=useState(''),[custom,setCustom]=useState(false),[twoStage,setTwoStage]=useState(false),[overrides,setOverrides]=useState({}),[commonModel,setCommonModel]=useState(null),[modelOverrides,setModelOverrides]=useState({});
   const [showAll,setShowAll]=useState(false),[saving,setSaving]=useState(false),[error,setError]=useState('');
   const [folderMode,setFolderMode]=useState(''),[folder,setFolder]=useState(null),[folderTrusted,setFolderTrusted]=useState(false);
-  const [enableNormal,setEnableNormal]=useState(normalPermissionsReady),[registered,setRegistered]=useState(null),[registrationUncertain,setRegistrationUncertain]=useState(false);
+  const [enableNormal,setEnableNormal]=useState(false),[registered,setRegistered]=useState(null),[registrationUncertain,setRegistrationUncertain]=useState(false);
   const permitted=availableFor(connections,classification);
   const activeRoles=twoStage?roles:roles.filter(([role])=>role!=='instructor');
   const selected=Object.fromEntries(activeRoles.map(([role])=>[role,custom&&overrides[role]||provider]));
@@ -418,20 +429,17 @@ function ProjectForm({connections,normalPermissionsReady,onCreated,onPolicyChang
   const presetEligible=canApplyExecutionPreset(connections,classification,permitted.map(c=>c.id));
   const opusPresetEligible=canApplyExecutionPreset(connections,classification,permitted.map(c=>c.id),opusPresetRoles);
   const recommended=opusPresetEligible?{roles:opusPresetRoles,models:opusPresetModels,label:'Opusで計画、Codexで指示・レビュー、Devinで実装'}:presetEligible?{roles:presetRoles,models:presetModels,label:'Codexで計画・指示・レビュー、Devinで実装'}:null;
-  const matchesPreset=(preset)=>!!preset&&Object.keys(preset.roles).every(role=>selected[role]===preset.roles[role]&&roleModels[role]===preset.models[role]);
-  const normalRouteReady=twoStage&&custom&&(matchesPreset({roles:opusPresetRoles,models:opusPresetModels})||matchesPreset({roles:presetRoles,models:presetModels}));
-  const missing=[!name.trim()&&'プロジェクト名を入力',folderMode&&!folder&&'対象フォルダを確定',!classification&&'公開区分を選択',classification&&!provider&&'使用する接続先を選択',provider&&allowed.some(id=>!permitted.some(c=>c.id===id))&&'各担当の接続先の送信許可を確認',provider&&activeRoles.some(([role])=>roleModels[role]&&!modelsFor(connections.find(c=>c.id===selected[role])).includes(roleModels[role]))&&'更新後に選択できなくなったモデルを選び直す',enableNormal&&!normalPermissionsReady&&'通常実行の準備状況を確認',enableNormal&&!normalRouteReady&&'通常実行向けの担当・モデルを選択'].filter(Boolean);
+  const routeReady=normalRouteReady({roles:selected,roleModels,allowed,classification},connections);
+  const missing=[!name.trim()&&'プロジェクト名を入力',folderMode&&!folder&&'対象フォルダを確定',!classification&&'公開区分を選択',classification&&!provider&&'使用する接続先を選択',provider&&allowed.some(id=>!permitted.some(c=>c.id===id))&&'各担当の接続先の送信許可を確認',provider&&activeRoles.some(([role])=>roleModels[role]&&!modelsFor(connections.find(c=>c.id===selected[role])).includes(roleModels[role]))&&'更新後に選択できなくなったモデルを選び直す',enableNormal&&!normalPermissionsReady&&'通常実行の準備状況を確認'].filter(Boolean);
+  const unconfigured=permitted.filter(c=>allowed.includes(c.id)&&!c.available).map(c=>c.label);
   const valid=!missing.length;
-  const choices=connections.filter(c=>showAll||c.available||allowed.includes(c.id));
+  const choices=connections.filter(c=>showAll||c.available||permitted.includes(c)||allowed.includes(c.id));
   function applyPreset(value){
     setProvider(value.roles.planner);setOverrides(value.roles);setModelOverrides(value.models);setCommonModel(value.models.planner);setCustom(true);setTwoStage(true);
   }
   function chooseClass(value){
-    const eligible=availableFor(connections,value).map(connection=>connection.id);
-    const next=canApplyExecutionPreset(connections,value,eligible,opusPresetRoles)?{roles:opusPresetRoles,models:opusPresetModels}:canApplyExecutionPreset(connections,value,eligible,presetRoles)?{roles:presetRoles,models:presetModels}:null;
     setClassification(value);setError('');setRegistered(null);setRegistrationUncertain(false);
-    if(next)applyPreset(next);
-    else {setProvider('');setOverrides({});setCommonModel(null);setModelOverrides({});setCustom(false);setTwoStage(false);}
+    setProvider('');setOverrides({});setCommonModel(null);setModelOverrides({});setCustom(false);setTwoStage(false);
   }
   async function permit(connection){
     setSaving(true);setError('');
@@ -450,7 +458,7 @@ function ProjectForm({connections,normalPermissionsReady,onCreated,onPolicyChang
       if(!result?.id)throw Error('登録結果を読み取れませんでした。');
       if(!enableNormal){onCreated(result);return;}
       try{
-        const updated=await request(`orchestration/projects/${encodeURIComponent(result.id)}/normal-permission`,{body:{enabled:true,previous:null}});
+        const updated=await request(`orchestration/projects/${encodeURIComponent(result.id)}/normal-permission`,{body:{enabled:true,previous:null,expectedPermissionGeneration:result.permissionGeneration??0}});
         onCreated(updated);
       }catch(e){setRegistered(result);setError('プロジェクトは登録済みです。通常実行の状態を確認してください。'+e.message);}
     }catch(e){
@@ -467,7 +475,7 @@ function ProjectForm({connections,normalPermissionsReady,onCreated,onPolicyChang
       if(!current)throw Error('登録済みプロジェクトを確認できません。');
       if(current.normalPermissionId){onCreated(current);return;}
       if(registered.permissionGeneration!==current.permissionGeneration||assignmentChanged(registered.roles,registered.roleModels,current.roles,current.roleModels))throw Error('担当設定が変更されています。プロジェクトを開いて確認してください。');
-      const updated=await request(`orchestration/projects/${encodeURIComponent(registered.id)}/normal-permission`,{body:{enabled:true,previous:null}});
+      const updated=await request(`orchestration/projects/${encodeURIComponent(registered.id)}/normal-permission`,{body:{enabled:true,previous:null,expectedPermissionGeneration:current.permissionGeneration??0}});
       onCreated(updated);
     }
     catch(e){setError('プロジェクトは登録済みです。通常実行の状態を確認してください。'+e.message);}finally{setSaving(false);}
@@ -511,9 +519,11 @@ function ProjectForm({connections,normalPermissionsReady,onCreated,onPolicyChang
           </fieldset>;
         })}</div>}
       </>}
-      <fieldset><legend>通常実行</legend><label className="check"><input type="checkbox" disabled={!normalPermissionsReady} checked={enableNormal} onChange={event=>setEnableNormal(event.target.checked)}/>登録後に通常実行を有効にする</label><p className="muted">有効にすると、Devinに専用の空フォルダを登録します。依頼の送信には毎回承認が必要です。</p>
-        {enableNormal&&recommended&&!normalRouteReady&&<button type="button" onClick={()=>applyPreset(recommended)}>推奨構成を使う：{recommended.label}</button>}
-        {enableNormal&&classification&&!recommended&&<p className="notice" role="status">通常実行には、OpusまたはCodex、Devinの送信許可とモデル設定が必要です。必要な接続先の「送信を許可して選ぶ」を先に行うか、「登録のみ」にしてください。</p>}
+      <fieldset><legend>通常実行</legend><label className="check"><input type="checkbox" disabled={!normalPermissionsReady&&!enableNormal} checked={enableNormal} onChange={event=>setEnableNormal(event.target.checked)}/>登録後に通常実行を有効にする</label><p className="muted">依頼の送信には毎回承認が必要です。{provider&&normalWorkspaceDescription(selected)}</p>
+        {!normalPermissionsReady&&<p className="notice" role="status">通常実行の承認設定を確認できません。管理PCで初期化と実行状況を確認してください。プロジェクトの登録はできます。</p>}
+        {enableNormal&&unconfigured.length>0&&<p className="notice" role="status">登録後、実行を承認する前に管理PCで {unconfigured.join('、')} の接続を準備してください。</p>}
+        {enableNormal&&recommended&&!routeReady&&<button type="button" onClick={()=>applyPreset(recommended)}>推奨構成を使う（任意）：{recommended.label}</button>}
+        {enableNormal&&classification&&!routeReady&&<p className="notice" role="status">通常実行には、送信を許可した接続先を計画・実装・レビューに選んでください。単一の接続先でも、役割ごとに異なる接続先でも登録できます。モデルは接続先の既定値のままでも構いません。</p>}
         {folder&&<p className="muted">選んだフォルダは{folderTrusted?'承認した依頼で使えます。':'信頼するまで依頼には渡しません。'} </p>}
       </fieldset>
       {error&&<p className="notice" role="status">{error}</p>}
@@ -599,14 +609,14 @@ function ProjectModels({project,connections,busy,onSaved,sectionRef}){
   </fieldset>:<button type="button" onClick={beginEdit}>担当・モデル設定を変更</button>}</section>;
 }
 
-function NormalPermissionSettings({project,ready,busy,onSaved,sectionRef}){
+function NormalPermissionSettings({project,connections,ready,busy,onSaved,sectionRef}){
   const [saving,setSaving]=useState(false),[error,setError]=useState('');
   const enabled=typeof project.normalPermissionId==='string'&&project.normalPermissionId.length>0;
-  const routeMatches=matchesExecutionPreset(project,presetRoles,presetModels)||matchesExecutionPreset(project,opusPresetRoles,opusPresetModels);
+  const routeMatches=normalRouteReady(project,connections);
   async function change(value){
     setSaving(true);setError('');
     try{
-      const updated=await request(`orchestration/projects/${encodeURIComponent(project.id)}/normal-permission`,{body:{enabled:value,previous:project.normalPermissionId??null}});
+      const updated=await request(`orchestration/projects/${encodeURIComponent(project.id)}/normal-permission`,{body:{enabled:value,previous:project.normalPermissionId??null,expectedPermissionGeneration:project.permissionGeneration??0}});
       onSaved(updated);
     }catch(cause){setError(cause.message);}
     finally{setSaving(false);}
@@ -615,8 +625,8 @@ function NormalPermissionSettings({project,ready,busy,onSaved,sectionRef}){
     {error&&<p className="notice" role="status">{error}</p>}
     <label className="check"><input type="checkbox" checked={enabled} disabled={(!enabled&&(!ready||!routeMatches))||busy||saving} onChange={event=>void change(event.target.checked)}/>{saving?'保存中…':'このプロジェクトで通常実行を有効にする'}</label>
     <p className="muted">外部への送信は、依頼ごとに内容と権限を確認して承認した後です。</p>
-    <details><summary>有効にすると何が変わる？</summary><p>Devin専用の空の作業フォルダを作り、Devinにはその場所だけを信頼済みとして登録します。プロジェクト内のファイル操作は、依頼ごとに許可します。無効にすると、以降の操作が止まります。</p></details>
-    {ready&&!enabled&&!routeMatches&&<p className="muted">先に「担当・モデル設定を変更」でCodex、Devin SWE-2 Medium、またはOpusを含む対応構成を選び、保存してください。</p>}
+    <details><summary>有効にすると何が変わる？</summary><p>{normalWorkspaceDescription(project.roles)}プロジェクト内のファイル操作は、依頼ごとに許可します。無効にすると、以降の操作が止まります。</p></details>
+    {ready&&!enabled&&!routeMatches&&<p className="muted">先に「担当・モデル設定を変更」で、送信を許可した接続先を計画・実装・レビューに選んで保存してください。単一の接続先でも、役割ごとに異なる接続先でも構いません。</p>}
     {!enabled&&project.normalWorkspaceIdentity&&<p className="notice">通常実行は無効です。専用フォルダの後片付けが残っています。</p>}
     {!ready&&<p className="muted">通常実行の許可は、このLORD環境で準備が整うと設定できます。</p>}
     {enabled&&project.normalWorkspaceReady===false&&<p className="notice" role="status">通常実行の作業領域が未準備です。管理PCで設定してください{project.normalWorkspacePath&&<>：<code>{project.normalWorkspacePath}</code></>}。この設定はいつでも無効にできます。</p>}
@@ -928,7 +938,7 @@ function ProjectSettings({project,connections,normalPermissionsReady,busy,onSave
       })}</dl>
     </section>
     <ProjectModels sectionRef={modelsRef} {...{project,connections,busy,onSaved}}/>
-    <NormalPermissionSettings sectionRef={permissionRef} ready={normalPermissionsReady} {...{project,busy,onSaved}}/>
+    <NormalPermissionSettings sectionRef={permissionRef} ready={normalPermissionsReady} {...{project,connections,busy,onSaved}}/>
     <ProjectFolderSettings {...{project,busy,onSaved}}/>
   </div>;
 }
@@ -957,7 +967,7 @@ function ProjectRuns({project,goalLimits,targetRunId,system,session,connections,
     if(draft===storedDraft)return;
     session.update(project.id,draft);
     if(storedDraft&&storedDraft.binding!==binding)setFolderNotice('対象フォルダが変わったため、すべての工程を「渡さない」に戻しました。必要な工程だけ選び直してください。');
-    else if(storedDraft)setFolderNotice('担当または権限の設定が更新されました。工程ごとのフォルダ権限を確認してください。');
+    else if(storedDraft)setFolderNotice(binding?'担当または権限の設定が更新されました。工程ごとのフォルダ権限を確認してください。':'');
   },[storedDraft,binding,project.id,session,draft]);
   const [savingDefaults,setSavingDefaults]=useState(false);
   const [defaultsNotice,setDefaultsNotice]=useState('');
@@ -974,9 +984,9 @@ function ProjectRuns({project,goalLimits,targetRunId,system,session,connections,
   }
   const inputRef=useRef(null);
   const normalEnabled=typeof project.normalPermissionId==='string'&&project.normalPermissionId.length>0;
-  const normalRouteMatches=matchesExecutionPreset(project,presetRoles,presetModels)||matchesExecutionPreset(project,opusPresetRoles,opusPresetModels);
+  const normalRouteMatches=normalRouteReady(project,connections);
   const normalWorkspaceReady=project.normalWorkspaceReady===true;
-  const canLoop=!!goalLimits&&normalEnabled&&normalPermissionsReady&&normalRouteMatches;
+  const canLoop=!!goalLimits&&normalEnabled&&normalPermissionsReady&&normalRouteMatches&&stageRoles.length===4;
   const goalMode=canLoop&&draft?.goalMode===true;
   const [cleanupDraft,setCleanupDraft]=useState(null);
   const cleanupKey=JSON.stringify([project.id,binding,project.permissionGeneration,project.normalPermissionId,stageAccess.worker,stageFileActions.worker.includes('delete')]);

@@ -30,17 +30,36 @@ test('ordinary request lists offer archive and restore, never permanent deletion
   assert.doesNotMatch(list,/delete-empty|空依頼を(?:一括)?削除|削除する|canDeleteEmpty/);
 });
 
-test('new project registration offers normal execution and stops duplicate registration after an unknown outcome',()=>{
+test('new project registration makes normal execution an explicit opt-in for any authorized three or four stage route',()=>{
   const source=fs.readFileSync(new URL('./request-ui/project-orchestration.jsx',import.meta.url),'utf8');
   const form=source.slice(source.indexOf('function ProjectForm('),source.indexOf('function ProjectModels('));
   assert.match(form,/登録後に通常実行を有効にする/);
   assert.match(form,/登録して通常実行を有効にする/);
-  assert.match(form,/推奨構成を使う：/);
+  assert.match(form,/const \[enableNormal,setEnableNormal\]=useState\(false\)/);
+  assert.match(form,/推奨構成を使う（任意）：/);
+  assert.match(form,/単一の接続先でも、役割ごとに異なる接続先でも登録できます/);
+  assert.match(form,/expectedPermissionGeneration:result\.permissionGeneration\?\?0/);
+  assert.match(form,/expectedPermissionGeneration:current\.permissionGeneration\?\?0/);
+  assert.doesNotMatch(form,/const next=canApplyExecutionPreset/);
   assert.match(form,/onReconcile/);
   assert.match(form,/registrationUncertain/);
   assert.match(form,/通常実行をもう一度有効にする/);
   assert.match(form,/async function permit\(connection\)/);
   assert.match(form,/onClick=\{\(\)=>permit\(c\)\}/);
+});
+
+test('normal execution and goal-loop eligibility use authorized routes rather than a provider preset',()=>{
+  const source=fs.readFileSync(new URL('./request-ui/project-orchestration.jsx',import.meta.url),'utf8');
+  assert.match(source,/const normalRouteReady=\(project,connections\)=>\{/);
+  assert.match(source,/\['planner','worker','reviewer'\]\.every\(role=>stageRoles\.includes\(role\)\)/);
+  assert.match(source,/array\(connection\.classifications\)\.includes\(project\.classification\)/);
+  assert.match(source,/array\(project\.allowed\)\.includes\(project\.roles\[role\]\)/);
+  assert.match(source,/normalWorkspaceDescription=roles=>Object\.values\(roles\?\?\{\}\)\.includes\('devin'\)/);
+  assert.match(source,/normalRouteMatches&&stageRoles\.length===4/);
+  assert.match(source,/expectedPermissionGeneration:project\.permissionGeneration\?\?0/);
+  const status=fs.readFileSync(new URL('./request-ui/orchestration-status.mjs',import.meta.url),'utf8');
+  assert.match(status,/単一の接続先でも、役割ごとに異なる接続先でも構いません/);
+  assert.doesNotMatch(status,/担当・モデル構成は通常実行に対応していません/);
 });
 
 test('model catalog refresh is explicit, bounded, and preserves missing draft selections',()=>{

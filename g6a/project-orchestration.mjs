@@ -262,6 +262,14 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
     const models=modelsFor(p,p.roleModels);
     return orderFor(p.roles).map(role=>({role,...meta(allowed(p,p.roles[role])),model:models[role]}));
   }
+  function normalRoutesMatch(p,routes){
+    if(!p.normalPermissionId)return false;
+    // Older grants covered only the original four-stage presets. Never treat
+    // one of those grants as permission to use another adapter or model.
+    if(!Object.hasOwn(p,'normalRoutes'))return isNormalPreset(routes);
+    return match(p.normalRoutes,routes.map(({permission,...route})=>route));
+  }
+  const usesDevin=p=>Object.values(p.roles).includes('devin');
   function projectAbsolutePath(p){
     requireValue(p.folder?.trusted===true&&p.folder.root===folders.rootLabel,'信頼済みのプロジェクトフォルダを確認してください。',403);
     return join(p.folder.root,p.folder.path);
@@ -406,11 +414,13 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
   }
   function workspaceReady(p,forStart=false){
     if(!p.normalPermissionId)return false;
+    if(!usesDevin(p))return !p.normalWorkspaceIdentity;
+    if(!p.normalWorkspaceIdentity)return false;
     try{const status=normalWorkspaces.status(p.id,{expectedIdentity:p.normalWorkspaceIdentity});return status.enabled===true&&(!forStart||status.availableForStart===true)&&match(status.identity,p.normalWorkspaceIdentity);}catch{return false;}
   }
   function normalContractEligible(spec,p){
     return !!spec.normalPermissionId&&p.id===spec.projectId&&spec.normalPermissionId===p.normalPermissionId&&
-      isNormalPreset(spec.routes)&&normalProjectPolicyReady(c)&&workspaceReady(p);
+      normalRoutesMatch(p,spec.routes)&&normalProjectPolicyReady(c)&&workspaceReady(p);
   }
   function sameOrNestedFolder(a,b){
     if(!a||!b||a.root!==b.root)return false;
@@ -427,22 +437,33 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
     }
   }
   function setNormalPermission(id,b){
-    requireValue(exact(b,['enabled','previous'])&&typeof b.enabled==='boolean'&&(b.previous===null||typeof b.previous==='string'),'通常利用の設定を確認してください。',400);
+    requireValue((exact(b,['enabled','previous'])||exact(b,['enabled','previous','expectedPermissionGeneration']))&&typeof b.enabled==='boolean'&&(b.previous===null||typeof b.previous==='string'),'通常利用の設定を確認してください。',400);
     let created;
     try{
       const updated=c.tx(()=>{
         const p=project(id);
         requireValue((p.normalPermissionId??null)===b.previous,'通常利用の設定が変わりました。再取得してください。');
         if(b.enabled){
-          requireValue(normalProjectPolicyReady(c)&&isNormalPreset(normalProjectRoutes(p)),'対応する担当とモデルを保存してから有効にしてください。');
+          if(Object.hasOwn(b,'expectedPermissionGeneration'))checkPermissionGeneration(p,b);
+          requireValue(normalProjectPolicyReady(c),'管理PCで通常実行の承認設定を初期化してください。');
+          const routes=normalProjectRoutes(p);
+          requireValue(validRoles(p.roles)&&routes.every(route=>['cli','sdk','api'].includes(route.kind)),'登録した接続先と担当設定を確認してください。');
           if(p.normalPermissionId)return p;
-          if(p.normalWorkspaceIdentity)normalWorkspaces.disable(id,p.normalWorkspaceIdentity);
-          created=normalWorkspaces.enable(id);
-          requireValue(created.enabled&&created.identity,'Devinの作業フォルダを確認できません。');
-          p.normalPermissionId=randomUUID();p.normalWorkspaceIdentity=created.identity;
+          if(p.normalWorkspaceIdentity){
+            normalWorkspaces.disable(id,p.normalWorkspaceIdentity);
+            delete p.normalWorkspaceIdentity;
+          }
+          if(usesDevin(p)){
+            try{created=normalWorkspaces.enable(id);}
+            catch{throw new OrchestrationError('Devinの専用作業フォルダを準備できません。管理PCでDevinの接続と信頼設定を確認してください。');}
+            requireValue(created.enabled&&created.identity,'Devinの作業フォルダを確認できません。');
+            p.normalWorkspaceIdentity=created.identity;
+          }
+          p.roleModels=modelsFor(p,p.roleModels);
+          p.normalPermissionId=randomUUID();p.normalRoutes=routes;
         }else{
           if(!p.normalPermissionId)return p;
-          delete p.normalPermissionId;delete p.fileActionDefaults;
+          delete p.normalPermissionId;delete p.normalRoutes;delete p.fileActionDefaults;
         }
         p.permissionGeneration=(p.permissionGeneration??0)+1;
         c.u('update orch_projects set data=? where id=?',JSON.stringify(p),id);
@@ -551,12 +572,12 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
       requireValue(p.folder?.trusted&&b.expectedFolderBinding===p.folder.bindingId,'信頼済みフォルダの設定が変わりました。再取得してください。');
       checkPermissionGeneration(p,b);
       requireValue(sameMapping(b.previous,p.stageAccessDefaults??null),'権限の既定値が別の画面で変わりました。再取得してください。');
-      validateStageAccess(b.stageAccess,orderFor(p.roles),'edit',{plannerEdit:!!p.normalPermissionId&&isNormalPreset(normalProjectRoutes(p))});
+      validateStageAccess(b.stageAccess,orderFor(p.roles),'edit',{plannerEdit:normalRoutesMatch(p,normalProjectRoutes(p))});
       modelsFor(p,p.roleModels);
       trustedRun(p,{folder:p.folder});
       requireValue(match(b.previousFileActions??null,p.fileActionDefaults??null),'整理操作の既定値が変わりました。再取得してください。');
       if(hasActions){
-        const actions=normalizedFileActions(b.stageFileActions,b.stageAccess,!!p.normalPermissionId&&isNormalPreset(normalProjectRoutes(p)));
+        const actions=normalizedFileActions(b.stageFileActions,b.stageAccess,normalRoutesMatch(p,normalProjectRoutes(p)));
         if(actions.planner.length||actions.worker.length)p.fileActionDefaults=actions;
         else delete p.fileActionDefaults;
       }
@@ -591,7 +612,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
     if(!changed&&sameAllowed)return previous;
     if(sameAllowed)next.allowed=previous.allowed;
     if(changed){
-      delete next.normalPermissionId;delete next.fileActionDefaults;
+      delete next.normalPermissionId;delete next.normalRoutes;delete next.fileActionDefaults;
       if(previous.stageAccessDefaults)next.stageAccessDefaults=Object.fromEntries(orderFor(next.roles).map(role=>[
         role,previous.roles[role]===next.roles[role]&&oldModels[role]===next.roleModels[role]?previous.stageAccessDefaults[role]??'none':'none'
       ]));
@@ -639,7 +660,9 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
       const models=modelsFor(p,p.roleModels);
       const roles=orderFor(p.roles),stageAccess=b.stageAccess;
       if(Object.hasOwn(b,'expectedPermissionGeneration'))checkPermissionGeneration(p,b);
-      const normalCandidate=!!p.normalPermissionId&&isNormalPreset(roles.map(role=>({role,...meta(allowed(p,p.roles[role])),model:models[role]})));
+      const routes=roles.map(role=>({role,...meta(allowed(p,p.roles[role])),model:models[role]}));
+      const normalCandidate=normalRoutesMatch(p,routes);
+      requireValue(!p.normalPermissionId||normalCandidate,'通常実行の接続先またはモデルが変わりました。設定を確認して通常実行を有効にし直してください。');
       if(stageAccess!==undefined)validateStageAccess(stageAccess,roles,b.folderAccess,{plannerEdit:normalCandidate&&b.task!==qualificationTask&&b.task!==oldTask});
       const effective=role=>stageAccess?.[role]??b.folderAccess??'none';
       const usesFolder=roles.some(role=>effective(role)!=='none');
@@ -656,10 +679,10 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
       const created=Date.now(),due=created+30*60_000;
       const spec={projectId:id,classification:p.classification,task:b.task.trim(),due,projectSnapshot:projectPin(p,usesFolder),
         ...(usesFolder?{folder:p.folder,folderAccess:b.folderAccess}:{}),...(stageAccess?{stageAccess}:{}),
-        routes:roles.map(role=>({role,...meta(allowed(p,p.roles[role])),model:models[role]}))};
-      if(spec.task!==qualificationTask&&spec.task!==oldTask&&p.normalPermissionId&&isNormalPreset(spec.routes))spec.normalPermissionId=p.normalPermissionId;
+        routes};
+      if(spec.task!==qualificationTask&&spec.task!==oldTask&&normalCandidate)spec.normalPermissionId=p.normalPermissionId;
       if(b.goalMode===true){
-        requireValue(!!spec.normalPermissionId&&isNormalPreset(spec.routes),'ゴールまで進める機能は通常実行の4工程でのみ使えます。',400);
+        requireValue(!!spec.normalPermissionId&&roles.length===4,'ゴールまで進める機能は通常実行の4工程でのみ使えます。',400);
         spec.goalMode=true;spec.goalLimits={maxRounds:GOAL_MAX_ITERATIONS,maxCalls:b.goalMaxCalls??GOAL_DEFAULT_MODEL_CALLS};
       }
       if(Object.hasOwn(b,'stageFileActions')){
@@ -1006,7 +1029,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
               const result=await Promise.race([new Promise((_,reject)=>{
                 timedOut=()=>reject(Error('接続先が時間内に完了しませんでした。'));
                 signal.addEventListener('abort',timedOut,{once:true});
-              }),adapter.invoke(input,{cwd:dispatchCwd,signal,onBeforeContact:check,onContact:()=>{contact=true;},...(onDiagnostic?{onDiagnostic}:{}),...(useWorkerDir?{qualificationCall:callCounts.worker}:{}),...(spec.normalPermissionId&&route.role==='worker'?{normalProjectId:spec.projectId,normalWorkspaceIdentity:project(spec.projectId).normalWorkspaceIdentity}:{}),...(Object.hasOwn(route,'model')?{model:route.model}:{})})]);
+              }),adapter.invoke(input,{cwd:dispatchCwd,signal,onBeforeContact:check,onContact:()=>{contact=true;},...(onDiagnostic?{onDiagnostic}:{}),...(useWorkerDir?{qualificationCall:callCounts.worker}:{}),...(spec.normalPermissionId&&route.connection==='devin'?{normalProjectId:spec.projectId,normalWorkspaceIdentity:project(spec.projectId).normalWorkspaceIdentity}:{}),...(Object.hasOwn(route,'model')?{model:route.model}:{})})]);
               if(typeof result==='string'&&result.trim()&&Buffer.byteLength(result)<=65536){
                 if(spec.executionLeaseMs)check();
                 contact=false;returned=true;

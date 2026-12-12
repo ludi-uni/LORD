@@ -8,7 +8,7 @@ export function projectStartGuidance(system,options={}){
     const hasNormalContext=['normalPermissionsReady','normalEnabled','normalRouteMatches','normalWorkspaceReady'].some(key=>Object.hasOwn(options,key));
     if(!hasNormalContext)return {message:'外部処理の結果を確認するため、保護設定で新しい実行を停止しています。'};
     if(!normalPermissionsReady)return {message:'通常実行の設定機能がまだ準備中です。管理PCの設定を確認してください。'};
-    if(!normalRouteMatches)return {message:'この担当・モデル構成は通常実行に対応していません。対応構成を選んで保存してください。',target:'models'};
+    if(!normalRouteMatches)return {message:'通常実行には、送信を許可した接続先を計画・実装・レビューに選んで保存してください。単一の接続先でも、役割ごとに異なる接続先でも構いません。',target:'models'};
     if(!normalEnabled)return {message:'このプロジェクトでは通常実行がまだ有効になっていません。実行許可を確認してください。',target:'permission'};
     if(!normalWorkspaceReady)return {message:'通常実行の作業領域を確認できません。実行許可を開いて、作業領域の案内を確認してください。',target:'permission'};
     return {message:'外部処理の結果を確認するため、保護設定で新しい実行を停止しています。'};

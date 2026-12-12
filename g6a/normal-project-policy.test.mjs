@@ -362,7 +362,7 @@ test('goal planner saves a canonical record only after its goal plan validates',
  assert.match(record,/計画書を保存してから実装する/);assert.match(record,/実装結果を確認する/);
  assert.match(record,/## 計画担当の補足\n\n実施手順案: 成果を照合する。\n未確認点: テストデータを確認する。/);
 });
-test('Claude Opus is allowed only as the planner and completes all four gated stages',async t=>{
+test('changing Claude models and roles requires a new grant and approval for the new route',async t=>{
  const {s,c,project,enable,draft,approve,terminal,calls}=await fixture(t);
  const p=project('opus-planner','claude','opus');enable(p.id);
  const makeDraft=()=>s.prepare(p.id,{task:'通常のテキストファイルを確認してください。',folderAccess:'edit',stageAccess:access,expectedFolderBinding:p.folder.bindingId}).id;
@@ -371,8 +371,13 @@ test('Claude Opus is allowed only as the planner and completes all four gated st
  assert.equal(calls[0].ctx.model,'opus');assert.equal(calls[2].ctx.normalProjectId,p.id);
  const stale=makeDraft();changeRouting(s,p,{roles:{...p.roles,instructor:'claude'},roleModels:{...p.roleModels,instructor:'sonnet'}});
  assert.equal(s.view(stale).normalPermissionEligible,false);
- assert.throws(()=>enable(p.id));
- assert.throws(()=>enable(project('wrong-opus-model','claude','sonnet').id));
+ enable(p.id);
+ await assert.rejects(()=>approve(stale));
+ const next=makeDraft();await approve(next);
+ assert.equal((await terminal(next)).state,'completed');
+ assert.deepEqual(calls.slice(4).map(x=>[x.id,x.ctx.model]),[['claude','opus'],['claude','sonnet'],['devin','swe-2-medium'],['codex','gpt-6.2-sol']]);
+ assert.ok(enable(project('sonnet-planner','claude','sonnet').id).normalPermissionId);
+ assert.throws(()=>project('unknown-model','claude','not-registered'),/モデル/);
 });
 test('Claude planner timeout records only safe provisional diagnostics and keeps result unknown',async t=>{
  const {s,c,project,enable,draft,approve,terminal}=await fixture(t,async(_text,ctx)=>{
