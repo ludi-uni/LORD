@@ -117,7 +117,7 @@ function listProcess(binary,args,{cwd,env,signal},input='',codex=false){
 }
 
 export async function discoverModels(id){
-  return withCatalogProfile(id,async({binary,home,env})=>{
+  return withCatalogProfile(id,async({binary,home,env,runtime})=>{
     const cwd=await mkdtemp(path.join(tmpdir(),'lord-models-'));
     const options={cwd,env:{...env,NO_COLOR:'1',DISABLE_AUTOUPDATER:'1',CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1'},signal:AbortSignal.timeout(15000)};
     try{
@@ -126,7 +126,7 @@ export async function discoverModels(id){
         if(index<1||flags[index-1]!=='-c')invalid();
         flags.splice(index-1,2);
         const rows=await listProcess(binary,[...flags,'app-server','--stdio'],options,'',true);
-        return modelRows(rows);
+        return {...modelRows(rows),runtime};
       }
       if(id==='claude'){
         const args=['--print','--input-format','stream-json','--output-format','stream-json','--verbose',

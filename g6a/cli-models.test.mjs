@@ -99,6 +99,42 @@ test('operator overrides stay authoritative and concurrent refreshes share one q
   assert.deepEqual(c.modelCatalog.observed,['discovered']);
 });
 
+test('Codex runtime metadata is allowlisted, cached without paths, and retained after a failed refresh',async t=>{
+  let calls=0;
+  const {service,connections,root}=fixture(t,async id=>{
+    assert.equal(id,'codex');
+    calls++;
+    if(calls===1)return {...modelRows([{id:'gpt-6.3-astra'}]),runtime:{source:'desktop',version:'0.177.1',path:'C:\\private\\codex.exe',extra:'discard'}};
+    throw Error('failed');
+  });
+  const codex=connections.get('codex');
+  await service.refreshModels({id:'codex'});
+  assert.deepEqual(codex.modelCatalog.runtime,{source:'desktop',version:'0.177.1'});
+  const cache=fs.readdirSync(root).find(name=>name.startsWith('cli-models-codex-'));
+  const saved=JSON.parse(fs.readFileSync(path.join(root,cache),'utf8'));
+  assert.deepEqual(saved.runtime,{source:'desktop',version:'0.177.1'});
+  assert.doesNotMatch(JSON.stringify(saved),/private|extra/);
+  await service.refreshModels({id:'codex'});
+  assert.equal(codex.modelCatalog.error,'failed');
+  assert.deepEqual(codex.modelCatalog.runtime,{source:'desktop',version:'0.177.1'});
+  assert.deepEqual(buildConnections([],{}, {root}).get('codex').modelCatalog.runtime,{source:'desktop',version:'0.177.1'});
+});
+
+test('missing or invalid Codex runtime metadata is omitted without retaining stale runtime data',async t=>{
+  let calls=0;
+  const {service,connections}=fixture(t,async id=>{
+    assert.equal(id,'codex');
+    calls++;
+    return calls===1?
+      {...modelRows([{id:'gpt-6.3-astra'}]),runtime:{source:'path',version:'0.177.1'}}:
+      {...modelRows([{id:'gpt-6.3-astra'}]),runtime:{source:'path',version:'v0.177.2',path:'C:\\private\\codex.exe'}};
+  });
+  await service.refreshModels({id:'codex'});
+  assert.deepEqual(connections.get('codex').modelCatalog.runtime,{source:'path',version:'0.177.1'});
+  await service.refreshModels({id:'codex'});
+  assert.equal(connections.get('codex').modelCatalog.runtime,undefined);
+});
+
 test('removal does not rewrite assigned models or allow approval of a stale draft',async t=>{
   const {service,core}=fixture(t,async()=>modelRows([{id:'different'}]));
   service.registerConnection({id:'claude',previous:[],classifications:['oss']});

@@ -232,6 +232,8 @@ function ModelCatalog({connections,onCatalog,busy}){
     finally{setPending('');}
   }
   const sources={bundled:'同梱一覧',configured:'管理者設定',cli:'CLI から取得',cache:'以前に取得した一覧'};
+  const runtimeSource={desktop:'デスクトップ同梱版',standalone:'単体版',path:'PATH から検出',configured:'管理者がパスを指定'};
+  const runtimeLabel=runtime=>runtime?.source&&runtimeSource[runtime.source]?`取得時の Codex CLI${runtime.version?' '+runtime.version:''}（${runtimeSource[runtime.source]}${runtime.version?'':'・バージョン不明'}）`:null;
   const errors={unavailable:'CLI または専用プロファイルの準備が必要です',unsupported:'この版は一覧取得に対応していません',failed:'取得できません。接続状態を確認してください',timeout:'取得が時間切れになりました',invalid:'一覧の形式を確認できません',busy:'使用中です。終了後に再試行してください'};
   const changes=providers.reduce((n,c)=>n+c.modelCatalog.added.length+c.modelCatalog.removed.length+c.modelCatalog.updated.length,0);
   return <details className="model-catalog"><summary>CLI モデル一覧・更新{changes>0&&`（前回との差分 ${changes}件）`}</summary>
@@ -239,10 +241,11 @@ function ModelCatalog({connections,onCatalog,busy}){
     <button type="button" disabled={!!pending||busy} onClick={()=>refreshModels()}>{pending==='all'?'更新中…':'すべての CLI を更新'}</button>
     {message&&<p role="status">{message}</p>}
     <div className="model-catalog-rows">{providers.map(c=>{
-      const info=c.modelCatalog;
+      const info=c.modelCatalog,description=runtimeLabel(info.runtime);
       return <article key={c.id}>
         <div><strong>{c.label}</strong> · {sources[info.source]}
           <small>{info.fetchedAt?'取得：'+new Date(info.fetchedAt).toLocaleString('ja-JP'):'未取得'}</small>
+          {description&&<small>{description}</small>}
           {info.error&&<small className="catalog-warning">{new Date(info.checkedAt).toLocaleTimeString('ja-JP')} · {errors[info.error]}</small>}
           {info.cached===false&&<small>候補を保存できません。再起動後に再取得してください。</small>}
         </div>

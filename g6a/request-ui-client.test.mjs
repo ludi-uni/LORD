@@ -52,6 +52,10 @@ test('model catalog refresh is explicit, bounded, and preserves missing draft se
   assert.match(source,/cache:'以前に取得した一覧'/);
   assert.match(source,/updated:catalog\.updated/);
   assert.match(source,/<ModelCatalog connections=\{data\.connections\}/);
+  assert.match(source,/取得時の Codex CLI/);
+  assert.match(source,/path:'PATH から検出',configured:'管理者がパスを指定'/);
+  assert.match(source,/バージョン不明/);
+  assert.doesNotMatch(source,/runtime\.path/);
 });
 
 test('request lists only describe organization when an eligible row is present',()=>{

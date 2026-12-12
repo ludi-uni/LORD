@@ -6,6 +6,7 @@ import {randomUUID} from 'node:crypto';
 
 import {restrictions} from '../g3b/l1-config.mjs';
 import {withNormalDevinWorkspace} from './normal-devin-workspace.mjs';
+import {resolveCodexRuntime} from './codex-runtime.mjs';
 
 export const cliCatalog=[
   {id:'codex',label:'Codex',command:'codex',destination:'OpenAI / Codex (gpt-6.2-sol)'},
@@ -85,6 +86,13 @@ export async function cliAvailable(id,{env=process.env}={}){
   try{return entries.has(id)&&!!await configuration(id,env);}catch{return false;}
 }
 
+async function projectRuntime(id,config,{refresh=false,signal}={}){
+  const env=childEnvironment(id,config.home);
+  if(id!=='codex')return {...config,env};
+  const resolved=await resolveCodexRuntime(config.binary,env,{fixed:!!process.env.LORD_CLI_CODEX_PATH,refresh,signal});
+  return {...resolved,home:config.home,env};
+}
+
 // Metadata reads use the same executable, dedicated home and per-profile
 // serialization as inference. Never queue a catalog check behind a running turn.
 export async function withCatalogProfile(id,read){
@@ -93,7 +101,7 @@ export async function withCatalogProfile(id,read){
   const key=runtimeKey(config.home);
   if(runtimeQueues.has(key))throw Error('busy');
   const release=await acquireRuntime(key);
-  try{return await read({...config,env:childEnvironment(id,config.home)});}
+  try{return await read(await projectRuntime(id,config,{refresh:true}));}
   finally{release();}
 }
 const denyDevin=['read','edit','grep','glob','exec','Read(/**)','Write(/**)','Fetch(https://*/*)','Fetch(http://*/*)','mcp__*'];
@@ -161,6 +169,7 @@ export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=nu
   signal?.throwIfAborted();
   const config=await configuration(id,process.env);if(!config)throw Error('CLIの登録と専用の認証設定を確認してください。');
   const run=async workingDirectory=>{
+    const {binary,env}=await projectRuntime(id,config,{signal});
     const claudeDiagnostic=id==='claude'&&typeof onDiagnostic==='function';
     const claudeSessionId=claudeDiagnostic?randomUUID():null;
     const request=await cliRequest(id,prompt,workingDirectory,config.home,model,qualificationCall,claudeSessionId,claudeDiagnostic);
@@ -172,7 +181,7 @@ export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=nu
       // that dispatch might happen, including a synchronous spawn failure.
       signal?.throwIfAborted();onBeforeContact?.();signal?.throwIfAborted();onContact?.();
       const output=await new Promise((resolve,reject)=>{
-        const child=spawnProcess(config.binary,args,{cwd:workingDirectory,env:childEnvironment(id,config.home),signal,shell:false,windowsHide:true,stdio:['pipe','pipe','pipe']});
+        const child=spawnProcess(binary,args,{cwd:workingDirectory,env,signal,shell:false,windowsHide:true,stdio:['pipe','pipe','pipe']});
         let report=()=>{};
         const abortOutcome=()=>signal?.aborted?(signal.reason?.name==='TimeoutError'?'timeout':'abort'):null;
         const onAbort=()=>{report({event:'aborted',localOutcome:abortOutcome()??'abort',receivedStructuredFinalResult:false});};
