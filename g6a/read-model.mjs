@@ -47,8 +47,8 @@ function index(rows,key) {
 
 // Scope is supplied by the host Core, not by the caller or by links in the database.
 // All SQL runs on a single connection in one synchronous deferred read transaction.
-export function createReadModel(db,{b3=false,trial=false,activeJob,publicPlans,archives=()=>[],validateProject=()=>false,validateDraft=()=>false,verifyOfflineBinding,offline=false,normalConsultationReady}={}) {
-  const context=(all,observedAt)=>({all,schema:new Set(all("select name from sqlite_schema where type in ('table','trigger')").map(x=>x.name)),observedAt,b3,trial,activeJob,publicPlans,archives,validateProject,validateDraft,verifyOfflineBinding,offline,normalConsultationReady});
+export function createReadModel(db,{b3=false,trial=false,activeJob,publicPlans,archives=()=>[],validateProject=()=>false,validateDraft=()=>false,verifyOfflineBinding,offline=false,normalConsultationReady,legacyCreateBefore}={}) {
+  const context=(all,observedAt)=>({all,schema:new Set(all("select name from sqlite_schema where type in ('table','trigger')").map(x=>x.name)),observedAt,b3,trial,activeJob,publicPlans,archives,validateProject,validateDraft,verifyOfflineBinding,offline,normalConsultationReady,legacyCreateBefore});
   function read(resource,opts={},workspaceSummaries) {
     let queryCount=0;
     const all=(sql,...params)=>{queryCount++;return db.prepare(sql).all(...params);};
@@ -266,7 +266,12 @@ function derive(ctx,resource,opts) {
     for(const why of new Set(projectApprovals.filter(p=>p.state==='draft'&&p.compatibility).map(p=>p.compatibility))) blockReasons.push(tagged('契約版／実行プロファイル',{kind:'consent',reason:why}));
   }
   if (projectApprovals.some(p=>p.existingBoundary.status==='unknown')) blockReasons.push(tagged('承認時のみ検証される条件',{kind:'unknown',reason:'boundary-not-fully-observed'}));
+  // A closed, unused B2 enrollment has no pending owner action. Keep the
+  // evidence in System; this affects neither eligibility nor execution checks.
+  const legacyClosed=!b3&&!trial&&!offline&&!normalConsultationReady&&!dialogs.length&&!active&&
+    Number.isSafeInteger(ctx.legacyCreateBefore)&&ctx.legacyCreateBefore>0&&now>=ctx.legacyCreateBefore;
   const system={qualifications:normalConsultationReady?[]:qualifications,dialogGrant:tagged('jobs',{present:dialogGrant}),localSlot:tagged('slot',{state:slot?'occupied':'free'}),
+    ...(legacyClosed?{legacyConsultationClosedAt:ctx.legacyCreateBefore}:{}),
     ...(normalConsultationReady?{normalConsultation:tagged('通常Workspaceの運用設定',{ready:normalConsultationReady()===true})}:{}),
     developmentBlocked:tagged('sqlite_schema.r22_dialog_slot',{value:quarantine}),blockReasons,
     multipleBlockers:blockReasons.length>1,unsettled,unlinkedUnknown:{count:unlinked.length,holdingSlot:unlinked.filter(x=>x.holdsSlot).length,source:'attempts.state + slot'},
@@ -362,7 +367,8 @@ function derive(ctx,resource,opts) {
   if (unlinked.length) attention.push(maintenance({system:true,count:unlinked.length},unlinked.some(x=>x.holdsSlot)));
   for (const u of unsettled) if (u.trialId) attention.push(maintenance({system:true,...u},u.holdsSlot));
   if (q?.state==='draft') attention.push(...attentionEntries(state(trialApproval.displayAllowed?'approve':'blocked','workspace-trial-proposal + 承認判定'),{trialId:q.id,approvalKind:KIND.qualification}));
-  if (blockReasons.length) attention.push(...attentionEntries(state('system-block',blockReasons),{system:true}));
+  const actionable=legacyClosed?blockReasons.filter(b=>b.reason!=='qualification-unconfirmed'):blockReasons;
+  if (actionable.length) attention.push(...attentionEntries(state('system-block',actionable),{system:true}));
   if (resource==='attention') {
     for (const entry of attention) if(!entry.view) Object.assign(entry,{view:'other',views:['other']});
     const ordered=attention.sort((a,b)=>a.priority-b.priority), legacy=ordered.filter(a=>a.deliveryStatus!=='confirmed');

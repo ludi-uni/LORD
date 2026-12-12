@@ -23,9 +23,9 @@ const array=x=>Array.isArray(x)?x:[];
 const availableFor=(connections,classification)=>connections.filter(connection=>array(connection.classifications).includes(classification));
 const stageInput=(stages,index)=>['依頼本文',...stages.slice(0,index).map(s=>(roles.find(([key])=>key===s.role)?.[1]??s.role)+'の出力')].join('・');
 const roleLabel=role=>roles.find(([key])=>key===role)?.[1]??role??'役割未記録';
-export function ParallelSettings({refresh,legacyBusy}){
+export function ParallelSettings({refresh,legacyBusy,normalPermissionsReady}){
   const [status,setStatus]=useState(null),[draft,setDraft]=useState(null),[saving,setSaving]=useState(false);
-  const [message,setMessage]=useState(''),[readError,setReadError]=useState(false),[reload,setReload]=useState(0),[refreshNotice,setRefreshNotice]=useState('');
+  const [message,setMessage]=useState(''),[readError,setReadError]=useState(null),[reload,setReload]=useState(0),[refreshNotice,setRefreshNotice]=useState('');
   const statusRef=useRef(null),draftRef=useRef(draft);
   useEffect(()=>{draftRef.current=draft;},[draft]);
   useEffect(()=>{
@@ -35,14 +35,14 @@ export function ParallelSettings({refresh,legacyBusy}){
         const previous=statusRef.current;
         statusRef.current=value;
         if(previous&&draftRef.current!==null&&draftRef.current!==value.limit&&previous.limit!==value.limit)setRefreshNotice(`保存済みの同時実行数が ${previous.limit} から ${value.limit} に更新されました。下書き ${draftRef.current} は変更していません。`);
-        setStatus(value);setReadError(false);
+        setStatus(value);setReadError(null);
       }
-    }).catch(()=>{if(!controller.signal.aborted)setReadError(true);});
+    }).catch(error=>{if(!controller.signal.aborted)setReadError(error);});
     return ()=>controller.abort();
   },[refresh,reload]);
   async function save(event){
     event.preventDefault();
-    if(saving||draft===null||draft===status.limit||draft<status.used)return;
+    if(saving||readError||draft===null||draft===status.limit||draft<status.used)return;
     setSaving(true);
     try{
       const value=await request('orchestration/parallel',{body:{limit:draft}});
@@ -52,20 +52,27 @@ export function ParallelSettings({refresh,legacyBusy}){
   }
   const dirty=draft!==null&&draft!==status?.limit;
   const saveReason=saving?'保存中です。':draft===null?'保存済みの設定を変更すると、ここで保存できます。':draft===status?.limit?'下書きは現在の保存済み設定と同じです。':draft<status?.used?`現在 ${status.used} 枠を使用中のため、それ未満にはできません。`:'';
+  const readMessage=readError?.status===503&&readError.message==='プロジェクト登録用DBを管理者が初期化してください。'?'プロジェクト登録用の保存領域は、まだ初期化されていません。管理者が初期化してから再取得してください。':
+    [401,403].includes(readError?.status)?'この設定を表示する権限を確認できません。LORD への接続または所有者の認証を確認してください。':
+    readError instanceof TypeError||[502,503,504].includes(readError?.status)?'設定サーバーに接続できません。ローカルサーバーの状態を確認してから再取得してください。':'実行枠を読み込めませんでした。再取得してください。';
   return <section className="panel"><h2>プロジェクトの並列実行</h2>
-    {readError?<p role="status">実行枠を読み込めませんでした。 <button onClick={()=>setReload(n=>n+1)}>再取得</button></p>:
+    {readError&&!status?<p role="alert">{readMessage} <button onClick={()=>setReload(n=>n+1)}>再取得</button></p>:
       !status?<p role="status">読み込み中…</p>:<form onSubmit={save}>
         <p>{status.limit}枠中、実行中 {status.active} · 確認待ち {status.held} · 空き {legacyBusy?0:status.available}</p>
+        {readError&&<p className="notice" role="status">{readMessage} 前回取得した枠数を表示しています。 <button type="button" disabled={saving} onClick={()=>setReload(n=>n+1)}>再取得</button></p>}
         {legacyBusy&&<p>従来の実行が枠を使用中です。解放後にプロジェクトを開始できます。</p>}
+        {normalPermissionsReady===false&&<p className="muted">この環境では同時実行数の上限を保存できます。並列実行の許可は未設定のため、現在の実行は1件ずつです。</p>}
         <p className="muted">保存済み：{status.limit} 枠 ／ {draft===null?'下書き：なし':dirty?`下書き：${draft} 枠（未保存）`:`下書き：${draft} 枠（保存済みと同じ）`}</p>
         {refreshNotice&&<p className="notice" role="status">{refreshNotice}</p>}
         <label>最大同時実行数 <select disabled={saving} value={draft??status.limit} onChange={e=>{const next=Number(e.target.value),value=next===status.limit?null:next;draftRef.current=value;setDraft(value);setRefreshNotice('');setMessage('');}}>
           {Array.from({length:10},(_,i)=>i+1).map(n=><option key={n} value={n} disabled={n<status.used}>{n}</option>)}
         </select></label>{' '}
-        <button disabled={saving||!dirty||draft<status.used}>{saving?'保存中…':'同時実行数を保存'}</button>{' '}
+        <div className="review-actions">
+        <button className="primary" disabled={saving||!!readError||!dirty||draft<status.used}>{saving?'保存中…':'同時実行数を保存'}</button>{' '}
         <button type="button" disabled={saving||draft===null} onClick={()=>{draftRef.current=null;setDraft(null);setRefreshNotice('');setMessage('下書きを保存済みの設定に戻しました。');}}>保存済みに戻す</button>
+        <button type="button" disabled={saving} onClick={()=>setReload(n=>n+1)}>枠数を再確認</button></div>
         {saveReason&&<p className="muted" role="status">{saveReason}</p>}
-        <p className="muted">実行中・確認待ちの合計 {status.used} 枠より少ない値は選べません。作業フォルダが重ならない別のプロジェクトを同時に実行できます。</p>
+        <p className="muted">1〜10枠から選べます。並列実行には、実行許可と重複しない作業フォルダが必要です。使用中の枠数より少なくすることはできません。</p>
       </form>}{message&&<p role="status">{message}</p>}
   </section>;
 }
@@ -223,6 +230,46 @@ function ConnectionSettings({connections,onSaved,busy}){
     {!connections.length?<p>接続先が登録されていません。設定担当者が接続先を用意してから再取得してください。</p>:
       connections.map(connection=><ConnectionPolicy key={connection.id} {...{connection,onSaved,busy}}/>)}
   </section>;
+}
+
+export function ProjectControls({refresh,reload,legacyBusy}){
+  const [catalog,setCatalog]=useState(null),[checking,setChecking]=useState(false),[error,setError]=useState('');
+  useEffect(()=>{
+    const controller=new AbortController();
+    setChecking(true);
+    request('orchestration',{signal:controller.signal}).then(value=>{
+      if(controller.signal.aborted)return;
+      if(!Array.isArray(value?.connections)||typeof value.prepared!=='boolean')throw Error();
+      setCatalog({...value,at:Date.now()});setError('');
+    }).catch(()=>{
+      if(!controller.signal.aborted){setError('接続先の状態を取得できませんでした。');setCatalog(null);}
+    }).finally(()=>{if(!controller.signal.aborted)setChecking(false);});
+    return ()=>controller.abort();
+  },[refresh]);
+  const connections=catalog?.connections??[];
+  const configured=connections.filter(c=>c.available);
+  function saved(id,classes){
+    setCatalog(value=>value&&{...value,connections:value.connections.map(c=>c.id===id?{...c,classifications:classes}:c)});
+    reload();
+  }
+  return <>
+    <section className="panel project-settings">
+      <h2>プロジェクトの実行先</h2>
+      <p role="status">{checking?'接続先を確認中…':error||catalog&&<>設定を検出した接続先 {configured.length} / {connections.length} 件 · {new Date(catalog.at).toLocaleTimeString('ja-JP')} 確認</>}</p>
+      {catalog&&<ul className="provider-summary">{connections.map(c=><li key={c.id}><strong>{c.label}</strong>
+        <span>{c.available?'設定あり':'接続準備が必要'}</span>
+        <small>{array(c.classifications).map(key=>classifications[key]).join('、')||'送信許可なし'}</small>
+      </li>)}</ul>}
+      <p className="muted">ここで確認するのは接続先の設定です。ログインや利用枠の確認、AIへの送信は行いません。</p>
+      <div className="review-actions"><button type="button" disabled={checking} onClick={reload}>接続先を再確認</button>
+        {catalog?.prepared&&<a className="button primary" href="#projects">{catalog.projects?.length?'プロジェクトを開く':'プロジェクトを登録する'}</a>}
+      </div>
+      {catalog?.prepared&&<details className="provider-permissions"><summary>送信許可を設定する</summary>
+        <ConnectionSettings connections={connections} onSaved={saved} busy={checking}/>
+      </details>}
+    </section>
+    <ParallelSettings refresh={refresh} legacyBusy={legacyBusy} normalPermissionsReady={catalog?.normalPermissionsReady}/>
+  </>;
 }
 
 function ModelPicker({label,connection,value,onChange}){

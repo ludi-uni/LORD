@@ -38,6 +38,45 @@ test('only newly observed workspace and project results notify, once, with count
   assert.equal(calls.length,2);
 });
 
+test('Access mode observes legacy inbox results without creating workspace or orchestration tables',t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  db.exec(`CREATE TABLE jobs(id TEXT PRIMARY KEY,state TEXT);
+    CREATE TABLE inbox(j TEXT,kind TEXT,digest TEXT,PRIMARY KEY(j,kind));
+    INSERT INTO jobs VALUES ('old','delivered'),('pending','running'),('missing','delivered'),('failed','running');
+    INSERT INTO inbox VALUES ('old','delivery','old');`);
+  const calls=[],poll=watchDesktopJobs(db,counts=>calls.push(counts),{production:true});
+  poll(both);
+  db.exec(`UPDATE jobs SET state='delivered' WHERE id='pending';
+    UPDATE jobs SET state='held' WHERE id='failed';
+    INSERT INTO inbox VALUES ('pending','delivery','hidden'),('failed','exception','hidden');`);
+  poll(both);poll(both);
+  assert.deepEqual(calls,[{completed:1,held:1}]);
+  assert.equal(db.prepare("SELECT count(*) n FROM sqlite_schema WHERE type='table'").get().n,2);
+});
+
+test('production settings require a matching verified Access owner and bind notification clicks to the configured HTTPS origin',async t=>{
+  const config=fixture(t),origin='https://lord.example.test',calls=[];
+  const desktop=createDesktopSettings({...config,port:4796,accessOrigin:origin,command:async(action,args)=>{
+    calls.push([action,...args]);return action==='NotifyAccess'?'sent':'off';
+  }});
+  const access={origin,authorize:async value=>value==='fixture-owner'?()=>true:null};
+  const app=appFor(origin,null,{desktop},{access,requestUiRoot:config.root});
+  const request=(route,token,body,source=origin)=>app.request(origin+'/api/desktop/'+route,{
+    headers:{host:new URL(origin).host,origin:source,'Cf-Access-Jwt-Assertion':token,'content-type':'application/json'},
+    ...(body?{method:'POST',body:JSON.stringify(body)}:{})});
+  assert.equal((await request('settings','')).status,403);
+  assert.equal((await request('test','not-owner',{})).status,403);
+  assert.equal((await request('startup','fixture-owner',{mode:'browser',previous:'off'},'https://other.example.test')).status,403);
+  assert.equal((await request('test','fixture-owner',{url:'https://other.example.test'})).status,400);
+  assert.deepEqual(calls,[]);
+  assert.deepEqual(await (await request('settings','fixture-owner')).json(),{startup:'off',production:true,noticeError:false,...off});
+  assert.equal((await request('test','fixture-owner',{})).status,200);
+  assert.deepEqual(calls,[['StatusAccess',process.execPath],['NotifyAccess',origin,'0','0']]);
+  for(const url of ['http://example.test','https://example.test/other','https://a@b.test','https://example.test:5555']){
+    assert.throws(()=>createDesktopSettings({...config,port:4796,accessOrigin:url}),/Invalid Access/);
+  }
+});
+
 test('enabling or changing preferences never replays old results or touches jobs',t=>{
   const {db}=fixture(t),calls=[];
   const poll=watchDesktopJobs(db,counts=>calls.push(counts));
@@ -158,6 +197,16 @@ $bytes=[Convert]::ToBase64String([IO.File]::ReadAllBytes($link))
 if((Set-LordLinkMode $shell $link $Node $entry off browser) -ne 'conflict'){throw 'Ownership'}
 if([Convert]::ToBase64String([IO.File]::ReadAllBytes($link)) -cne $bytes){throw 'Foreign link modified'}
 if((Get-LordNotice 2 1) -notmatch '完了 2 件、保留 1 件'){throw 'Counts'}
+$prodLink=Join-Path $PSScriptRoot 'LORD-Access.lnk'
+$prodEntry=Join-Path $PSScriptRoot 'テスト 空白\\g6a\\start-access-desktop.ps1'
+if((Set-LordLinkMode $shell $prodLink $Node $prodEntry minimized off) -ne 'minimized'){throw 'Access minimized'}
+if((Get-LordLinkMode $shell $prodLink $Node $entry) -ne 'conflict'){throw 'Wrong profile'}
+if((Set-LordLinkMode $shell $prodLink $Node $prodEntry browser minimized) -ne 'browser'){throw 'Access browser'}
+$saved=$shell.CreateShortcut($prodLink)
+if($saved.Arguments -notlike '*start-access-desktop.ps1*' -or $saved.Arguments -match 'LORD_ACCESS_|https:'){throw 'Unsafe shortcut'}
+if((Set-LordLinkMode $shell $prodLink $Node $prodEntry off browser) -ne 'off'){throw 'Access removal'}
+if((Get-LordOrigin 'https://lord.example.test' $true) -ne 'https://lord.example.test'){throw 'Access URL'}
+if((Get-LordOrigin 4798 $false) -ne 'http://127.0.0.1:4798'){throw 'Local URL'}
 `);
   execFileSync(path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe'),
     ['-NoLogo','-NoProfile','-NonInteractive','-STA','-File',check,script,process.execPath],{windowsHide:true,timeout:15000});

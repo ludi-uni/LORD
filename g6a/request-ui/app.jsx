@@ -15,7 +15,7 @@ import {RetainedCaseEditor,RetainedExamplesSummary,retainedExamples} from './ret
 import {ProjectRunList} from './project-run-list.jsx';
 import {detailComposer,openSystemFromSpec,systemSpecOrigin} from './detail-route.mjs';
 import {readProjectRunRoute,projectRunListOrigin,openProjectRunFromList} from './project-run-route.mjs';
-import {ProjectOrchestration,ParallelSettings} from './project-orchestration.jsx';
+import {ProjectOrchestration,ParallelSettings,ProjectControls} from './project-orchestration.jsx';
 import {WindowsSettings} from './windows-settings.jsx';
 import './style.css';
 
@@ -293,23 +293,23 @@ function ConsultationLimit({text}){
     {over&&<p className="notice" role="alert">{text.length>1000?'文字数':'バイト数'}が上限を超えています。本文は保持しています。上限内に短くしてください。</p>}
   </>;
 }
-function StartConsult({draft,setDraft,start,busy,canCreate,creationPending,ready,persisted,editor,takeOver,retryEditor,recovered,dismissRecovery}) {
+function StartConsult({draft,setDraft,start,busy,canCreate,creationPending,ready,persisted,editor,takeOver,retryEditor,recovered,dismissRecovery,legacyClosed}) {
   const editing=editor==='editing';
   const {over}=consultationLength(draft);
   return <section className="panel start">
-    <h2>新しい相談</h2>
+    <h2>{legacyClosed?'依頼の下書き':'新しい相談'}</h2>
     <label htmlFor="new-consult">やりたいこと</label>
-    <p id="consult-privacy" className="muted">公開できる情報だけを書いてください。モデルやリポジトリはあとで選べます。</p>
+    <p id="consult-privacy" className="muted">公開できる情報だけを書いてください。{!legacyClosed&&'モデルやリポジトリはあとで選べます。'}</p>
     <textarea id="new-consult" aria-describedby="consult-privacy consult-limit consult-next" aria-invalid={over} value={draft} readOnly={!editing} placeholder="例：CSVの列を並べ替える小さなツールを作りたい" onChange={e=>setDraft(e.target.value)}/>
     <ConsultationLimit text={draft}/>
     <DraftEditorNotice {...{editor,takeOver,retryEditor,recovered,dismissRecovery}}/>
-    <p id="consult-next">{ready===false?'AIとの接続前でも下書きを作成できます。接続が済むまで送信はできません。':'ここではAIに送信されません。次の画面で送信内容を確認できます。'}</p>
+    <p id="consult-next">{legacyClosed?'ここで入力した内容はこのブラウザーの下書きです。プロジェクトに自動転記・送信されません。':ready===false?'AIとの接続前でも下書きを作成できます。接続が済むまで送信はできません。':'ここではAIに送信されません。次の画面で送信内容を確認できます。'}</p>
     <div className="start-actions">
-      <button className="primary" aria-describedby="consult-next" disabled={busy||creationPending||!canCreate||!editing||over} onClick={start}>相談を始める</button>
+      {legacyClosed?<a className="button primary" href="#projects">プロジェクトから依頼する</a>:<button className="primary" aria-describedby="consult-next" disabled={busy||creationPending||!canCreate||!editing||over} onClick={start}>相談を始める</button>}
       {draft&&<small role="status" className={persisted?'saved':'notice'}>{persisted?'このブラウザーに保存済み':'入力内容を保存できていません。ページを閉じる前に本文を控えてください。'}</small>}
     </div>
     {creationPending&&<small role="status">作成済みの相談を確認中です。新しい本文は混ぜず、下の案内から再開または確認してください。</small>}
-    {canCreate===false&&<small>現在、新しい相談は作れません（保留中の作業が実行枠を使用中か、受付を確認できません）。</small>}
+    {legacyClosed?<p className="muted">旧相談の新規受付は終了しました。<a href="#system">資格の記録を確認する</a></p>:canCreate===false&&<small>現在、新しい相談は作れません（保留中の作業が実行枠を使用中か、受付を確認できません）。</small>}
   </section>;
 }
 function AttentionRow({item:x,open,view}) {
@@ -328,7 +328,7 @@ function AttentionRow({item:x,open,view}) {
       {kind==='decisions'&&x.action&&<p className="attention-reason">{x.action}</p>}
       <div className="attention-meta"><span className="attention-status">{label}</span>{heldError&&<span className="attention-status" data-view={kind==='held'?'errors':'held'}>{kind==='held'?(status[x.stateKey]??'エラー'):'保留'}</span>}{key&&<small>#{key.slice(-10)}</small>}</div>
       {heldError&&<small>同じ依頼が保留とエラーの両方に表示されます。</small>}
-      <details><summary>詳細・根拠</summary><p>{x.reason}</p>{x.impact&&x.impact!==x.reason&&<p>{x.impact}</p>}<p>{x.clearsWhen}</p><Facts value={x.source}/></details>
+      <details><summary>詳細・根拠</summary><p>{x.reason}</p>{x.impact&&x.impact!==x.reason&&<p>{x.impact}</p>}<p>{x.clearsWhen}</p>{x.stateKey==='system-block'&&Array.isArray(x.source)?<ul>{x.source.map((b,i)=><li key={i}>{reason[b.reason]??'システムで状態を確認してください。'}</li>)}</ul>:<Facts value={x.source}/>}</details>
     </div>
   </article>;
 }
@@ -337,7 +337,7 @@ function focusNewConsult(){
   input?.focus({preventScroll:true});
   input?.scrollIntoView({block:'center'});
 }
-function Home({refresh,reload,resume,resumeState,busy,open,startPanel,connections,setup}) {
+function Home({refresh,reload,resume,resumeState,busy,open,startPanel,connections,setup,legacyClosed}) {
   const a=useResource('attention?limit=3&offset=0','attention',refresh);
   const initialLayout=useRef(true);
   useEffect(()=>{
@@ -349,12 +349,13 @@ function Home({refresh,reload,resume,resumeState,busy,open,startPanel,connection
   const changeToken=resumeState.previousToken;
   const c=useResource(changeToken?`changes?since=${changeToken}`:null,'changes',refresh),[allChanges,AC]=useState(false);
   return <><div className="hero home-heading"><h1>ホーム</h1>
-    <button type="button" onClick={focusNewConsult}>相談欄へ</button>
+    <button type="button" onClick={focusNewConsult}>{legacyClosed?'下書きへ':'相談欄へ'}</button>
   </div>
   <div className="home-work">
     <Load result={a} retry={reload}>{d=>{const attention=d.attention??[],counts=d.viewCounts??{},countFor=key=>Number.isSafeInteger(counts[key])?counts[key]:null;
       return <><nav className="attention-summary" aria-label="要対応の分類">{attentionViewKeys.map(key=><a key={key} href={'#'+key} data-view={key}><span>{attentionViews[key]}</span><strong>{countFor(key)===null?'—':`${countFor(key)}件`}</strong></a>)}</nav>
-      <section className="panel attention-focus"><h2>優先して確認 <small>{d.total??attention.length}件中 {attention.length}件を表示</small></h2>{!attention.length?<p>現在、優先して確認する項目はありません。</p>:attention.map((x,i)=><AttentionRow item={x} open={open} key={JSON.stringify([x.stateKey,x.category,x.target,i])}/>)}</section></>;}}</Load>
+      <section className="panel attention-focus"><h2>優先して確認 <small>{d.total??attention.length}件中 {attention.length}件を表示</small></h2>{!attention.length?<><p>現在、優先して確認する項目はありません。</p>
+        {legacyClosed&&<div className="workspace-next"><span>作業を始める前に、接続先の設定と送信許可を確認できます。</span><a className="button primary" href="#system">実行先・並列数を設定する</a></div>}</>:attention.map((x,i)=><AttentionRow item={x} open={open} key={JSON.stringify([x.stateKey,x.category,x.target,i])}/>)}</section></>;}}</Load>
     {startPanel}
   </div>
   <ConnectionCard connections={connections} setup={setup} reload={reload}/>
@@ -786,14 +787,19 @@ function Detail({d,tab,planId,dialogRows,dialogLoadError,cap,store,act,open,navi
 }
 function System({result,reload,open,refresh}) {return <><h1>システム管理</h1><Load result={result} retry={reload}>{({system:s})=>{const unsettled=Array.isArray(s.unsettled)?s.unsettled:[],unlinked=s.unlinkedUnknown??{},unlinkedCount=Number.isSafeInteger(unlinked.count)?unlinked.count:null,holdingSlot=Number.isSafeInteger(unlinked.holdingSlot)?unlinked.holdingSlot:null,needsMaintenance=unsettled.length>0||unlinkedCount===null||unlinkedCount>0,blockKind={quarantine:'隔離',qualification:'資格',resource:'実行枠',consent:'承認条件',unknown:'未確認'};
   const protectedRun=projectQuarantined(s);
-  return <><WindowsSettings refresh={refresh}/><ParallelSettings refresh={refresh} legacyBusy={s.localSlot?.state==='occupied'}/>{protectedRun&&<section className="panel" aria-labelledby="quarantine-heading">
+  const closed=!!s.legacyConsultationClosedAt;
+  return <>{closed?<ProjectControls refresh={refresh} reload={reload} legacyBusy={s.localSlot?.state==='occupied'}/>:<><WindowsSettings refresh={refresh}/><ParallelSettings refresh={refresh} legacyBusy={s.localSlot?.state==='occupied'}/></>}{protectedRun&&<section className="panel" aria-labelledby="quarantine-heading">
     <h2 id="quarantine-heading">プロジェクト実行が停止している理由</h2>
     <p>{s.localSlot?.state==='free'?'従来の実行枠は空いています。 ':''}過去の外部処理に対する保護設定が有効なため、通常実行が許可されていないプロジェクトは開始できません。</p>
     <p>管理者が対象の試行と接続先アカウントの処理履歴・利用明細を照合し、再開できる範囲を判断します。</p>
     <button type="button" onClick={reload}>現在の状態を再取得</button>
-  </section>}<section className="panel"><h2>実行と資格</h2><p>従来の実行枠：{s.localSlot?.state==='free'?'空き':s.localSlot?.state==='occupied'?'使用中':'未確認'}</p><p>実行枠の空き、外部処理の精算、実行の許可は別々の事実です。</p><ul>{s.blockReasons.filter(b=>!protectedRun||b.reason!=='external-quarantine').map((b,i)=><li key={i}>{reason[b.reason]??'実行条件の一部を確認できません。'} {blockKind[b.kind]&&<small>（{blockKind[b.kind]}）</small>}</li>)}</ul>{s.normalConsultation?(s.normalConsultation.ready?<p>Codexへの相談送信：準備済み。作業の実行には、計画ごとの承認が必要です。</p>:<p>Codexへの相談送信は準備が整っていません。<a href="#home">ホームの「AIとの接続」を確認</a>してください。下書きは作成できます。</p>):<details><summary>資格の記録</summary><ul>{s.qualifications.map((q,i)=><li key={i}>L{q.level}：{q.status==='verified'?'確認済み':'未確認'}</li>)}</ul></details>}
+  </section>}<section className="panel"><h2>{closed?'旧相談の受付と資格記録':'実行と資格'}</h2>
+    {closed&&<p>旧相談の新規受付は {format(s.legacyConsultationClosedAt)} に終了しました。下の資格は旧試験専用です。新しいプロジェクトの登録・送信許可とは別に管理されます。</p>}<p>従来の実行枠：{s.localSlot?.state==='free'?'空き':s.localSlot?.state==='occupied'?'使用中':'未確認'}</p><p>実行枠の空き、外部処理の精算、実行の許可は別々の事実です。</p><ul>{s.blockReasons.filter(b=>(!protectedRun||b.reason!=='external-quarantine')&&(!closed||b.reason!=='qualification-unconfirmed')).map((b,i)=><li key={i}>{reason[b.reason]??'実行条件の一部を確認できません。'} {blockKind[b.kind]&&<small>（{blockKind[b.kind]}）</small>}</li>)}</ul>{s.normalConsultation?(s.normalConsultation.ready?<p>Codexへの相談送信：準備済み。作業の実行には、計画ごとの承認が必要です。</p>:<p>Codexへの相談送信は準備が整っていません。<a href="#home">ホームの「AIとの接続」を確認</a>してください。下書きは作成できます。</p>):<details><summary>資格の記録（{s.qualifications.filter(q=>q.status==='verified').length} / {s.qualifications.length} 確認済み）</summary>
+      <p>旧相談の送信許可：{s.dialogGrant?.present?'記録あり':'記録なし'}</p><ul>{s.qualifications.map((q,i)=><li key={i}>L{q.level}：{q.status==='verified'?'確認済み':'未確認'}</li>)}</ul></details>}
+  {closed&&<p className="muted">記録は試験結果から読み取ります。この画面で手動で合格にすることはできません。</p>}
+  {!s.normalConsultation&&<div className="review-actions"><button type="button" onClick={reload}>資格記録を再確認</button><small role="status">確認時刻 {format(result.data.snapshot.observedAt)}</small></div>}
   {s.trialView&&recordId(s.trialView.id)&&<><h3>実行先の資格化試験</h3><p>{s.trialView.goal??'試験目的未記録'}</p><button onClick={()=>open(types[1],s.trialView.id)}>試験契約を確認</button><ExecutionBoundary value={s.trialView.executionBoundary}/><Progress records={s.trialView.observations??[]} progress={s.trialView.progress}/></>}
-  </section><section className="panel"><h2>未確定の外部処理と保守</h2>{needsMaintenance?<><p>担当：{s.maintainer?.role??'設定なし'} ／ 緊急度：未確定</p><p>依頼等に紐づく記録 {unsettled.length} 件、紐づかない記録 {unlinkedCount===null?'未確認':`${unlinkedCount} 件`}。自動で再送・精算しません。</p>{unlinkedCount!==null&&unlinkedCount>0&&<p>紐づかない記録のうち、実行枠を保持している件数：{holdingSlot===null?'未確認':`${holdingSlot} 件`}</p>}<ul>{unsettled.map((r,i)=><li key={i}>{r.planId??r.dialogId??r.trialId??'記録'}：{r.holdsSlot?'枠を保持':'枠は保持していない'} · {format(r.observedAt)}</li>)}</ul><details><summary>保守担当向けの手順</summary><p>記録と影響を確認してから、別の保守手順に従ってください。この画面では資源の解放・再送・精算はできません。</p><ol><li>対象の依頼・試行と、実行枠の保持を照合してください。</li><li>送信境界・終端・外部側の結果を、権限のある担当者が確認してください。担当未設定なら所有者が担当を決めます。</li><li>証拠が揃うまでは再送・枠の手動解放・精算済みへの変更をしないでください。保守レビューと所有者承認は通常の実行承認と別です。</li></ol><details><summary>技術詳細：保守手順の参照先</summary><code>scripts/inspect-last-run.mjs</code> ／ <code>g2/local-recovery.mjs</code></details></details></>:<p>結果が未確定の外部処理の記録はありません。</p>}</section>
+  </section>{closed&&<WindowsSettings refresh={refresh}/>}<section className="panel"><h2>未確定の外部処理と保守</h2>{needsMaintenance?<><p>担当：{s.maintainer?.role??'設定なし'} ／ 緊急度：未確定</p><p>依頼等に紐づく記録 {unsettled.length} 件、紐づかない記録 {unlinkedCount===null?'未確認':`${unlinkedCount} 件`}。自動で再送・精算しません。</p>{unlinkedCount!==null&&unlinkedCount>0&&<p>紐づかない記録のうち、実行枠を保持している件数：{holdingSlot===null?'未確認':`${holdingSlot} 件`}</p>}<ul>{unsettled.map((r,i)=><li key={i}>{r.planId??r.dialogId??r.trialId??'記録'}：{r.holdsSlot?'枠を保持':'枠は保持していない'} · {format(r.observedAt)}</li>)}</ul><details><summary>保守担当向けの手順</summary><p>記録と影響を確認してから、別の保守手順に従ってください。この画面では資源の解放・再送・精算はできません。</p><ol><li>対象の依頼・試行と、実行枠の保持を照合してください。</li><li>送信境界・終端・外部側の結果を、権限のある担当者が確認してください。担当未設定なら所有者が担当を決めます。</li><li>証拠が揃うまでは再送・枠の手動解放・精算済みへの変更をしないでください。保守レビューと所有者承認は通常の実行承認と別です。</li></ol><details><summary>技術詳細：保守手順の参照先</summary><code>scripts/inspect-last-run.mjs</code> ／ <code>g2/local-recovery.mjs</code></details></details></>:<p>結果が未確定の外部処理の記録はありません。</p>}</section>
   </>}}</Load></>;}
 function draftOrigin(route){
   const draft=history.state?.localDraft;
@@ -936,9 +942,9 @@ function App(){
 
       <Boundary key={route.page+':'+(route.id??'')} label="依頼デスク">
       {route.page==='detail'&&originList?.request===route.id&&<a className="return-list" href={'#'+originList.page}>‹ {attentionViews[originList.page]??'依頼一覧'}に戻る</a>}
-      {route.page==='home'&&<Home {...{refresh,reload,open,busy,resumeState}} connections={caps?.connections} setup={caps?.connectionSetup} startPanel={<StartConsult persisted={persisted.new===true} draft={drafts.new??''} setDraft={v=>setDraft('new',v)} start={()=>begin((drafts.new??'').trim())} busy={busy} creationPending={!!creation} canCreate={caps?.dialogCanCreate} ready={!caps?null:!caps.connections||caps.connections.consultation.state==='ready'} editor={editors.new??'pending'} takeOver={()=>draftStore.takeOver('new')} retryEditor={()=>draftStore.retryEditor('new')} recovered={recovered?.new} dismissRecovery={()=>draftStore.dismissRecovery('new')}/>} resume={capture}/>}
+      {route.page==='home'&&<Home legacyClosed={!!system.data?.system.legacyConsultationClosedAt} {...{refresh,reload,open,busy,resumeState}} connections={caps?.connections} setup={caps?.connectionSetup} startPanel={<StartConsult legacyClosed={!!system.data?.system.legacyConsultationClosedAt} persisted={persisted.new===true} draft={drafts.new??''} setDraft={v=>setDraft('new',v)} start={()=>begin((drafts.new??'').trim())} busy={busy} creationPending={!!creation} canCreate={caps?.dialogCanCreate} ready={!caps?null:!caps.connections||caps.connections.consultation.state==='ready'} editor={editors.new??'pending'} takeOver={()=>draftStore.takeOver('new')} retryEditor={()=>draftStore.retryEditor('new')} recovered={recovered?.new} dismissRecovery={()=>draftStore.dismissRecovery('new')}/>} resume={capture}/>}
       {attentionViewKeys.includes(route.page)&&<AttentionPage view={route.page} offset={categoryOffsets[route.page]??0} setOffset={v=>setCategoryOffsets(prev=>({...prev,[route.page]:v}))} returnHref={returnFocus===originList?.request&&route.page===originList?.page?originList.href:null} {...{refresh,reload,open}}/>}
-      {route.page==='list'&&<List workspace={caps?.workspaceRequest} draftPanel={<LocalDrafts {...{drafts,draftStore,refresh,reload,busy}} onResume={resumeDraft} returnDialog={returnFocus===originList?.request?originList.dialog:null}/>} createPanel={<div className="create">{caps?.consultationUnqualified&&<p role="status">環境の承認待ちです。相談を作成して入力欄に下書きできますが、まだCodexへ送信できません。</p>}<button className="primary" disabled={busy||!!creation||caps?.dialogCanCreate!==true} onClick={()=>begin('',null)}>新しい相談を始める</button>{caps?.dialogCanCreate===false&&<small>現在、新規相談の受付を確認できません。</small>}</div>} view={listView} setView={setListView} projectReturn={projectReturn} clearProjectReturn={()=>setProjectReturn(null)} returnHref={returnFocus===originList?.request&&originList?.page==='list'?originList.href:null} {...{refresh,reload,act,busy}}/>}
+      {route.page==='list'&&<List workspace={caps?.workspaceRequest} draftPanel={<LocalDrafts {...{drafts,draftStore,refresh,reload,busy}} onResume={resumeDraft} returnDialog={returnFocus===originList?.request?originList.dialog:null}/>} createPanel={system.data?.system.legacyConsultationClosedAt?<div className="create"><a className="button primary" href="#projects">プロジェクトから依頼する</a></div>:<div className="create">{caps?.consultationUnqualified&&<p role="status">環境の承認待ちです。相談を作成して入力欄に下書きできますが、まだCodexへ送信できません。</p>}<button className="primary" disabled={busy||!!creation||caps?.dialogCanCreate!==true} onClick={()=>begin('',null)}>新しい相談を始める</button>{caps?.dialogCanCreate===false&&<small>現在、新規相談の受付を確認できません。</small>}</div>} view={listView} setView={setListView} projectReturn={projectReturn} clearProjectReturn={()=>setProjectReturn(null)} returnHref={returnFocus===originList?.request&&originList?.page==='list'?originList.href:null} {...{refresh,reload,act,busy}}/>}
       {route.page==='projects'&&<ProjectOrchestration key={route.runId?JSON.stringify([route.projectId,route.runId]):'projects'} targetProjectId={route.projectId} targetRunId={route.runId} session={projectSession} refresh={refresh} busy={busy} system={system.data?.system} explicitRefresh={explicitRefresh} refreshStatus={reloadExplicitly}/>}
       {route.page==='system'&&<>{systemOrigin&&<a className="return-list" href={systemOrigin}>‹ 依頼の仕様に戻る</a>}<System result={system} {...{reload,open,refresh}}/></>}
       {route.page==='invalid'&&<section className="panel"><h1>このURLを開けません</h1><a href="#list">依頼一覧に戻る</a></section>}

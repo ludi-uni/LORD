@@ -126,6 +126,13 @@
 .project-provider p { margin: 6px 0; }
 .project-settings > summary { cursor: pointer; }
 .project-settings .panel { padding-inline: 0; border: 0; }
+.provider-summary { list-style: none; padding: 0; }
+.provider-summary li { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr) minmax(0,1.5fr); gap: 4px 12px; border-top: 1px solid var(--line); padding: 8px 0; }
+.provider-permissions > summary { color: var(--accent); padding: 10px 0; }
+@media(max-width:650px) {
+  .provider-summary li { grid-template-columns: minmax(0,1fr) auto; }
+  .provider-summary small { grid-column: 1/-1; }
+}
 .project-controls > section { scroll-margin-top: 88px; }
 .project-controls fieldset, .connection-policy { margin: 10px 0; padding: 12px; min-width: 0; border: 1px solid var(--line); border-radius: 8px; }
 .project-controls > section > fieldset { padding: 0; border: 0; }

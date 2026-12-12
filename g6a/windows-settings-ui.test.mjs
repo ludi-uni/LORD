@@ -20,3 +20,13 @@ test('Windows settings makes stale, cancellation, and notification limits explic
   assert.match(source,/ブラウザーを閉じていても、LORD のローカルサーバーが動作している必要があります。/);
   assert.match(source,/この画面を開いただけでは AI や Windows の権限・設定を変更しません。/);
 });
+
+test('production settings keep Windows-host actions and Access startup boundaries explicit',()=>{
+  assert.match(source,/value\.production===undefined\|\|typeof value\.production==='boolean'/);
+  assert.match(source,/const production=settings\.production===true/);
+  assert.match(source,/LORD を動かしている Windows ホスト PC で行われます。スマートフォンやリモートのブラウザーには表示されません。/);
+  assert.match(source,/production\?'LORD-Access\.lnk':'LORD\.lnk'/);
+  assert.match(source,/トンネルの起動・停止は別の運用/);
+  assert.match(source,/この設定で Access を無効化することはありません。/);
+  assert.match(source,/初期設定は「起動しない」です。/);
+});

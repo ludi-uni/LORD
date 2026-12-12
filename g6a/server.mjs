@@ -1,5 +1,6 @@
 import {registerProjectWorkspaceApi} from './project-workspace.mjs';
-import {registerDesktopApi} from './desktop-settings.mjs';
+import {createDesktopSettings,registerDesktopApi,windowsCommand} from './desktop-settings.mjs';
+import path from 'node:path';
 import {ConsultationFailure} from './consultation-receipt.mjs';
 import {ApprovalRefused} from './approval-readiness.mjs';
 import {registerOrchestrationApi} from './project-orchestration.mjs';
@@ -24,7 +25,7 @@ a.use('*',async(c,next)=>{const unsafe=c.req.method!=='GET';if(c.req.header('hos
 await next();});a.use('/api/*',bodyLimit({maxSize:core.normalDialog?147456:8192}));if(!access&&!localWithoutPairing)a.post('/api/pair',async c=>{const v=(await c.req.json()).code;if(paired||misses++>=10||typeof v!=='string'||Buffer.byteLength(v)!==Buffer.byteLength(code)||!timingSafeEqual(Buffer.from(v),Buffer.from(code)))return c.text('Forbidden',403);paired=true;c.header('Set-Cookie',`${cookieName}=${session}; HttpOnly; SameSite=Strict; Path=/api`);if(pairing)c.header('Set-Cookie',`${cookieName}_device=${pairing.issue()}; HttpOnly; SameSite=Strict; Path=/api; Max-Age=${pairing.maxAge}`,{append:true});return c.json({ok:true,remembered:!!pairing})});a.use('/api/*',async(c,next)=>{const jar=c.req.header('cookie')?.split('; ')??[];if(!access&&!localWithoutPairing&&(!paired||!jar.includes(cookieName+'='+session))&&!(pairing&&pairing.verify(jar.find(x=>x.startsWith(cookieName+'_device='))?.slice(cookieName.length+8)))){
   c.header('X-LORD-Auth','pairing-required');
   return c.text('Unauthorized',401);
-};await next()});if(localWithoutPairing&&core.desktop)registerDesktopApi(a,core.desktop);if(core.projectOrchestration)registerOrchestrationApi(a,core.projectOrchestration);if(core.projectWorkspace)registerProjectWorkspaceApi(a,core.projectWorkspace);if(core.readModel)registerReadApi(a,core.readModel);if(core.workspaceRequest){const api=core.workspaceRequest;a.post('/api/workspace-requests/:id/resume-plan',async c=>{const b=await c.req.json();if(!b||!['resumeFrom','dialogId,resumeFrom'].includes(Object.keys(b).sort().join(',')))return c.text('Invalid request',400);return c.json(api.resumePlan(c.req.param('id'),b));});a.get('/api/workspace-requests/:id/saved-specification',c=>{
+};await next()});if(core.desktop&&(localWithoutPairing&&!core.desktop.accessOrigin||access&&access.origin===origin&&core.desktop.accessOrigin===origin))registerDesktopApi(a,core.desktop);if(core.projectOrchestration)registerOrchestrationApi(a,core.projectOrchestration);if(core.projectWorkspace)registerProjectWorkspaceApi(a,core.projectWorkspace);if(core.readModel)registerReadApi(a,core.readModel);if(core.workspaceRequest){const api=core.workspaceRequest;a.post('/api/workspace-requests/:id/resume-plan',async c=>{const b=await c.req.json();if(!b||!['resumeFrom','dialogId,resumeFrom'].includes(Object.keys(b).sort().join(',')))return c.text('Invalid request',400);return c.json(api.resumePlan(c.req.param('id'),b));});a.get('/api/workspace-requests/:id/saved-specification',c=>{
   const q=c.req.query(),keys=Object.keys(q).sort().join(',');
   if(!(keys===''||keys==='choices'&&q.choices==='1'||keys==='dialogId,revision'&&/^[a-f0-9-]{36}$/.test(q.dialogId)&&/^[1-9][0-9]*$/.test(q.revision)&&Number.isSafeInteger(Number(q.revision))))return c.text('Invalid request',400);
   return c.json(api.savedSpecification(c.req.param('id'),{choices:q.choices==='1',dialogId:q.dialogId,revision:q.revision===undefined?undefined:Number(q.revision)}));
@@ -80,8 +81,21 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   const localOrigin=`http://${(b2||port===4794)?'localhost':'127.0.0.1'}:${port}`;
   const origin=access?.origin??localOrigin;
   const orchestrationFactory=b2?await (await import('./orchestration-connections.mjs')).loadOrchestrationFactory():null;
-  const core=b2?(await import('./pure-live.mjs')).b2Service({orchestrationFactory}):mode==='LIMITED_LIVE'?
+  // Only the validated Access owner may manage the production host. Keep
+  // preferences and the startup shortcut separate from the loopback instance.
+  const desktopFactory=b2&&access&&process.platform==='win32'&&process.env.LOCALAPPDATA
+    ?db=>createDesktopSettings({db,root:path.join(process.env.LOCALAPPDATA,'LORD'),port,accessOrigin:origin,
+      standard:process.env.LORD_G7B3!=='1'&&!process.env.LORD_ORCHESTRATION_REGISTRATION&&!process.env.LORD_PROJECTS_ROOT})
+    :null;
+  const core=b2?(await import('./pure-live.mjs')).b2Service({orchestrationFactory,desktopFactory}):mode==='LIMITED_LIVE'?
     (await import('./live-store.mjs')).liveService():service({mode,location:process.env.LORD_DATA_DIR});
   const code=access?null:randomBytes(16).toString('hex'),app=appFor(origin,code,core,{access});
-  serve({hostname:'127.0.0.1',port,fetch:app.fetch},()=>{core.projectOrchestration?.recoverInterrupted();console.log(access?origin+'  Cloudflare Access':origin+'  一回限りのペアリングコード: '+code);});
+  serve({hostname:'127.0.0.1',port,fetch:app.fetch},()=>{
+    core.desktop?.start();
+    core.projectOrchestration?.recoverInterrupted();
+    console.log(access?origin+'  Cloudflare Access':origin+'  一回限りのペアリングコード: '+code);
+    if(core.desktop&&process.argv[2]==='--startup-browser'){
+      void windowsCommand('OpenAccess',[origin]).catch(()=>console.error('LORD の公開 URL を開けませんでした。'));
+    }
+  });
 }

@@ -34,11 +34,16 @@ export function desktopPreferences(root){
 }
 
 // Read only IDs and terminal states. No prompts, filenames or project names leave LORD.
-export function watchDesktopJobs(db,notify){
+export function watchDesktopJobs(db,notify,{production=false}={}){
   const revision=db.prepare('SELECT total_changes() AS writes, (SELECT data_version FROM pragma_data_version) AS external');
-  const read=db.prepare(`SELECT j.id,j.state FROM jobs j
-    WHERE (j.state IN ('completed','held') AND EXISTS (SELECT 1 FROM orch_runs r WHERE r.id=j.id))
-       OR (j.state IN ('delivered','held') AND EXISTS (SELECT 1 FROM normal_workspace_requests w WHERE w.job=j.id))`);
+  // Access installations can predate both workspace and orchestration tables.
+  const table=name=>db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+  const sources=[];
+  if(table('orch_runs'))sources.push("j.state IN ('completed','held') AND EXISTS (SELECT 1 FROM orch_runs r WHERE r.id=j.id)");
+  if(table('normal_workspace_requests'))sources.push("j.state IN ('delivered','held') AND EXISTS (SELECT 1 FROM normal_workspace_requests w WHERE w.job=j.id)");
+  if(production&&table('inbox'))sources.push(`EXISTS (SELECT 1 FROM inbox i WHERE i.j=j.id AND
+    ((j.state='delivered' AND i.kind='delivery') OR (j.state='held' AND i.kind='exception')))`);
+  const read=db.prepare('SELECT j.id,j.state FROM jobs j WHERE '+(sources.map(sql=>'('+sql+')').join(' OR ')||'0'));
   let previous=null,last=null;
   return function poll(options,reset=false){
     if(!options.completed&&!options.held){previous=null;last=null;return;}
@@ -58,10 +63,11 @@ export function watchDesktopJobs(db,notify){
 
 export async function windowsCommand(action,args=[]){
   const exe=path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+  const env=Object.fromEntries(Object.entries(process.env).filter(([name])=>!/^LORD_/i.test(name)));
   const operation=execute(exe,['-NoLogo','-NoProfile','-NonInteractive','-STA','-File',script,action,...args],{
-    windowsHide:true,timeout:action==='Apply'?65000:20000,maxBuffer:4096,
+    env,windowsHide:true,timeout:action.startsWith('Apply')?65000:20000,maxBuffer:4096,
   });
-  if(action!=='Notify')return (await operation).stdout.trim();
+  if(!action.startsWith('Notify'))return (await operation).stdout.trim();
   // Report submission immediately. The helper stays alive briefly to handle a click.
   return Promise.race([
     operation.then(result=>result.stdout.trim()),
@@ -75,30 +81,35 @@ export async function windowsCommand(action,args=[]){
   ]);
 }
 
-export function createDesktopSettings({db,root,port,standard,command=windowsCommand,preferences=desktopPreferences(root)}){
+export function createDesktopSettings({db,root,port,standard,accessOrigin=null,command=windowsCommand,preferences=desktopPreferences(root)}){
+  const production=accessOrigin!==null;
+  if(production&&(port!==4796||!/^https:\/\/[a-z0-9.-]+\.[a-z]{2,}$/.test(accessOrigin)||new URL(accessOrigin).origin!==accessOrigin)){
+    throw Error('Invalid Access notification origin');
+  }
+  const invoke=(action,args)=>command(production?action+'Access':action,args);
   let options=off,noticeError=false,changing=false,testing=false;
   try{options=preferences.read();}catch{noticeError=true;}
   let lastTest=0;
   async function dispatch(counts){
     try{
-      const result=await command('Notify',[String(port),String(counts.completed),String(counts.held)]);
+      const result=await invoke('Notify',[accessOrigin??String(port),String(counts.completed),String(counts.held)]);
       noticeError=result!=='sent';
     }catch{noticeError=true;}
     return !noticeError;
   }
-  const poll=watchDesktopJobs(db,counts=>void dispatch(counts));
+  const poll=watchDesktopJobs(db,counts=>void dispatch(counts),{production});
   const check=()=>{try{poll(options);}catch{noticeError=true;}};
   let reading=null;
   async function startup(){
     if(!standard)return 'unavailable';
-    if(!reading)reading=Promise.resolve().then(()=>command('Status',[process.execPath]))
+    if(!reading)reading=Promise.resolve().then(()=>invoke('Status',[process.execPath]))
       .then(value=>modes.includes(value)||value==='conflict'?value:'unavailable',()=>'unavailable')
       .finally(()=>{reading=null;});
     return reading;
   }
-  const get=async()=>({startup:await startup(),...options,noticeError});
+  const get=async()=>({startup:await startup(),...options,noticeError,...(production?{production:true}:{})});
   return {
-    get,
+    get,accessOrigin,
     start(){
       check();
       const timer=setInterval(check,3000);
@@ -128,7 +139,7 @@ export function createDesktopSettings({db,root,port,standard,command=windowsComm
           if(!standard)return {status:403};
           if(!exact(body,['mode','previous'])||!modes.includes(body.mode)||!modes.includes(body.previous))return {status:400};
           if(body.mode===body.previous)return {status:400};
-          const result=await command('Apply',[process.execPath,body.mode,body.previous]);
+          const result=await invoke('Apply',[process.execPath,body.mode,body.previous]);
           if(result==='cancelled')return {status:403};
           if(result==='conflict')return {status:409};
           if(result!==body.mode)return {status:503};

@@ -2,7 +2,7 @@ import React,{useEffect,useState} from 'react';
 import {api} from './client.mjs';
 
 const startupLabels={off:'起動しない',minimized:'最小化して起動',browser:'ブラウザーを開く',unavailable:'設定できません',conflict:'競合を解消してください'};
-const valid=value=>value&&typeof value==='object'&&['off','minimized','browser','unavailable','conflict'].includes(value.startup)&&typeof value.completed==='boolean'&&typeof value.held==='boolean'&&typeof value.noticeError==='boolean';
+const valid=value=>value&&typeof value==='object'&&['off','minimized','browser','unavailable','conflict'].includes(value.startup)&&typeof value.completed==='boolean'&&typeof value.held==='boolean'&&typeof value.noticeError==='boolean'&&(value.production===undefined||typeof value.production==='boolean');
 
 export function WindowsSettings({refresh}){
   const [settings,setSettings]=useState(null),[noticeDraft,setNoticeDraft]=useState(null),[startupDraft,setStartupDraft]=useState(null);
@@ -66,11 +66,12 @@ export function WindowsSettings({refresh}){
   const staleStartup=startup.previous!==settings.startup;
   const noticeChanged=!staleNotices&&(notices.completed!==notices.previous.completed||notices.held!==notices.previous.held);
   const startupChanged=!staleStartup&&startup.mode!==startup.previous;
+  const production=settings.production===true;
   return <section className="windows-settings panel" aria-labelledby="windows-settings-title"><h2 id="windows-settings-title">Windows の設定</h2>
-    <p className="muted">ブラウザーを閉じていても、LORD のローカルサーバーが動作している必要があります。この画面を開いただけでは AI や Windows の権限・設定を変更しません。</p>
+    <p className="muted">{production?'この公開画面からの通知テストと Windows の確認は、LORD を動かしている Windows ホスト PC で行われます。スマートフォンやリモートのブラウザーには表示されません。':'ブラウザーを閉じていても、LORD のローカルサーバーが動作している必要があります。'} この画面を開いただけでは AI や Windows の権限・設定を変更しません。</p>
     {state.readError&&<p role="alert">{state.readError} <button type="button" onClick={refreshSettings}>再取得</button></p>}
     <section className="windows-settings-notifications" aria-labelledby="windows-notifications-title"><h3 id="windows-notifications-title">作業の通知</h3>
-      <p className="muted">通常の依頼とプロジェクト実行が対象です。依頼名や本文を含めず、件数だけを通知します。</p>
+      <p className="muted">{production?'本番の納品・保留とプロジェクト実行が対象です。':'通常の依頼とプロジェクト実行が対象です。'}依頼名や本文を含めず、件数だけを通知します。{production&&' テスト通知も Windows ホスト PC にだけ送ります。'}</p>
       <p>現在：完了時 {settings.completed?'通知する':'通知しない'} ／ 保留時 {settings.held?'通知する':'通知しない'}{settings.noticeError&&' ／ Windows の通知状態を確認できません'}</p>
       <label className="check"><input type="checkbox" checked={notices.completed} disabled={!!busy} onChange={event=>setNoticeDraft({...notices,completed:event.target.checked})}/>完了時に通知する</label>
       <label className="check"><input type="checkbox" checked={notices.held} disabled={!!busy} onChange={event=>setNoticeDraft({...notices,held:event.target.checked})}/>保留時に通知する</label>
@@ -86,8 +87,8 @@ export function WindowsSettings({refresh}){
         {['unavailable','conflict'].includes(settings.startup)&&<option value={settings.startup}>{startupLabels[settings.startup]}</option>}
         {['off','minimized','browser'].map(mode=><option key={mode} value={mode}>{startupLabels[mode]}</option>)}
       </select></label>
-      {['unavailable','conflict'].includes(settings.startup)&&<p className="notice" role="status">{settings.startup==='conflict'?'既存の LORD.lnk をこのインストールのものと確認できません。上書きせずに停止しました。':'自動起動には標準の保存先、ポート 4798、Windows PowerShell が必要です。'}</p>}
-      <p className="muted">「最小化して起動」ではブラウザーを開きません。変更にはこの PC で Windows の確認が必要です。</p>
+      {['unavailable','conflict'].includes(settings.startup)&&<p className="notice" role="status">{settings.startup==='conflict'?<>既存の {production?'LORD-Access.lnk':'LORD.lnk'} をこのインストールのものと確認できません。上書きせずに停止しました。</>:production?'この公開配置には Windows ホスト PC のローカル起動機能がありません。':'自動起動には標準の保存先、ポート 4798、Windows PowerShell が必要です。'}</p>}
+      <p className="muted">「最小化して起動」ではブラウザーを開きません。初期設定は「起動しない」です。変更には Windows ホスト PC での確認が必要です。{production&&' LORD-Access.lnk は既存の Access 構成で LORD を起動するだけです。トンネルの起動・停止は別の運用であり、この設定で Access を無効化することはありません。'}</p>
       {staleStartup&&<p role="status">起動設定が変わりました。「変更を戻す」で最新の値に戻してください。</p>}
       <div className="review-actions"><button type="button" className="primary" disabled={!!busy||!startupChanged||['unavailable','conflict'].includes(settings.startup)} onClick={changeStartup}>{busy==='startup'?'Windows の確認待ち…':'起動設定を変更'}</button>{' '}
       <button type="button" disabled={!!busy||!startupDraft} onClick={()=>setStartupDraft(null)}>変更を戻す</button></div>
