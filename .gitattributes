@@ -1,0 +1,4 @@
+# These entry points are verified byte-for-byte by g4b/channel.mjs.
+g4b/child.mjs text eol=lf
+g4b/workspace-child.mjs text eol=lf
+g4b/codex-workspace-readback.mjs text eol=lf

@@ -1,9 +1,11 @@
 import {matchesProjectRun} from './project-run-route.mjs';
 import {assignmentChanged} from '../route-assignment.mjs';
+import {reviewRouting} from './project-settings.mjs';
 import {pollProjectRuns,projectDraft,writableProjectRole} from './project-session.mjs';
 import {projectStartBlock,projectStartGuidance,validRunDeadline,watchRunDeadline} from './orchestration-status.mjs';
 import React,{useEffect,useLayoutEffect,useRef,useState,useSyncExternalStore} from 'react';
 import {createPortal} from 'react-dom';
+import {ProjectWorkspace} from './project-workspace.jsx';
 
 const classifications={oss:'OSS（公開可能）',closed:'クローズドソース（非公開）'};
 const states={draft:'承認待ち',running:'実行中',held:'保留',completed:'完了',waiting:'未開始',reserved:'準備中',sending:'送信中',verified:'応答取得済み',collected:'応答取得後に停止',rejected:'送信前に停止',unknown:'結果未確定'};
@@ -21,34 +23,47 @@ const stageInput=(stages,index)=>['依頼本文',...stages.slice(0,index).map(s=
 const roleLabel=role=>roles.find(([key])=>key===role)?.[1]??role??'役割未記録';
 export function ParallelSettings({refresh,legacyBusy}){
   const [status,setStatus]=useState(null),[draft,setDraft]=useState(null),[saving,setSaving]=useState(false);
-  const [message,setMessage]=useState(''),[readError,setReadError]=useState(false),[reload,setReload]=useState(0);
+  const [message,setMessage]=useState(''),[readError,setReadError]=useState(false),[reload,setReload]=useState(0),[refreshNotice,setRefreshNotice]=useState('');
+  const statusRef=useRef(null),draftRef=useRef(draft);
+  useEffect(()=>{draftRef.current=draft;},[draft]);
   useEffect(()=>{
     const controller=new AbortController();
     request('orchestration/parallel',{signal:controller.signal}).then(value=>{
-      if(!controller.signal.aborted){setStatus(value);setReadError(false);}
+      if(!controller.signal.aborted){
+        const previous=statusRef.current;
+        statusRef.current=value;
+        if(previous&&draftRef.current!==null&&draftRef.current!==value.limit&&previous.limit!==value.limit)setRefreshNotice(`保存済みの同時実行数が ${previous.limit} から ${value.limit} に更新されました。下書き ${draftRef.current} は変更していません。`);
+        setStatus(value);setReadError(false);
+      }
     }).catch(()=>{if(!controller.signal.aborted)setReadError(true);});
     return ()=>controller.abort();
   },[refresh,reload]);
   async function save(event){
     event.preventDefault();
-    if(saving||draft===null)return;
+    if(saving||draft===null||draft===status.limit||draft<status.used)return;
     setSaving(true);
     try{
       const value=await request('orchestration/parallel',{body:{limit:draft}});
-      setStatus(value);setDraft(null);setMessage('同時実行数を保存しました。');
+      statusRef.current=value;draftRef.current=null;setStatus(value);setDraft(null);setRefreshNotice('');setMessage('同時実行数を保存しました。');
     }catch(error){setMessage(error.message);}
     finally{setSaving(false);setReload(n=>n+1);}
   }
+  const dirty=draft!==null&&draft!==status?.limit;
+  const saveReason=saving?'保存中です。':draft===null?'保存済みの設定を変更すると、ここで保存できます。':draft===status?.limit?'下書きは現在の保存済み設定と同じです。':draft<status?.used?`現在 ${status.used} 枠を使用中のため、それ未満にはできません。`:'';
   return <section className="panel"><h2>プロジェクトの並列実行</h2>
     {readError?<p role="status">実行枠を読み込めませんでした。 <button onClick={()=>setReload(n=>n+1)}>再取得</button></p>:
       !status?<p role="status">読み込み中…</p>:<form onSubmit={save}>
         <p>{status.limit}枠中、実行中 {status.active} · 確認待ち {status.held} · 空き {legacyBusy?0:status.available}</p>
         {legacyBusy&&<p>従来の実行が枠を使用中です。解放後にプロジェクトを開始できます。</p>}
-        <label>最大同時実行数 <select disabled={saving} value={draft??status.limit} onChange={e=>{setDraft(Number(e.target.value));setMessage('');}}>
+        <p className="muted">保存済み：{status.limit} 枠 ／ {draft===null?'下書き：なし':dirty?`下書き：${draft} 枠（未保存）`:`下書き：${draft} 枠（保存済みと同じ）`}</p>
+        {refreshNotice&&<p className="notice" role="status">{refreshNotice}</p>}
+        <label>最大同時実行数 <select disabled={saving} value={draft??status.limit} onChange={e=>{const next=Number(e.target.value),value=next===status.limit?null:next;draftRef.current=value;setDraft(value);setRefreshNotice('');setMessage('');}}>
           {Array.from({length:10},(_,i)=>i+1).map(n=><option key={n} value={n} disabled={n<status.used}>{n}</option>)}
         </select></label>{' '}
-        <button disabled={saving||draft===null||draft===status.limit||draft<status.used}>{saving?'保存中…':'保存'}</button>
-        <p className="muted">作業フォルダが重ならない別のプロジェクトを同時に実行できます。</p>
+        <button disabled={saving||!dirty||draft<status.used}>{saving?'保存中…':'同時実行数を保存'}</button>{' '}
+        <button type="button" disabled={saving||draft===null} onClick={()=>{draftRef.current=null;setDraft(null);setRefreshNotice('');setMessage('下書きを保存済みの設定に戻しました。');}}>保存済みに戻す</button>
+        {saveReason&&<p className="muted" role="status">{saveReason}</p>}
+        <p className="muted">実行中・確認待ちの合計 {status.used} 枠より少ない値は選べません。作業フォルダが重ならない別のプロジェクトを同時に実行できます。</p>
       </form>}{message&&<p role="status">{message}</p>}
   </section>;
 }
@@ -160,18 +175,51 @@ const matchesExecutionPreset=(project,roles,models)=>Object.keys(roles).every(ro
 const modelsFor=connection=>array(connection?.models).filter(model=>typeof model==='string'&&model.trim());
 const defaultModel=connection=>modelsFor(connection).includes(connection?.defaultModel)?connection.defaultModel:null;
 
-function ConnectionSettings({connections,onSaved,busy}){
-  const [pending,setPending]=useState({}),[error,setError]=useState(null);
-  const save=async(connection,classifications)=>{
-    setError(null);setPending(current=>({...current,[connection.id]:true}));
-    try{await request('orchestration/connections',{body:{id:connection.id,classifications,previous:array(connection.classifications)}});onSaved();}
-    catch(cause){setError(cause.message);}
-    finally{setPending(current=>({...current,[connection.id]:false}));}
+function ConnectionPolicy({connection,onSaved,busy}){
+  const group=useRef(null);
+  const [edit,setEdit]=useState(null),[pending,setPending]=useState(false),[message,setMessage]=useState('');
+  const current=array(connection.classifications),selected=edit?.next??current;
+  const stale=edit&&JSON.stringify(edit.previous)!==JSON.stringify(current);
+  const changed=Object.keys(classifications).filter(key=>selected.includes(key)!==current.includes(key));
+  const toggle=(key,checked)=>{
+    setMessage('');
+    const next=checked?[...selected,key]:selected.filter(x=>x!==key);
+    setEdit(next.length===current.length&&next.every(id=>current.includes(id))?null:{previous:edit?.previous??current,next});
   };
-  return <section className="panel"><h2>接続先の公開区分</h2><p>接続先ごとに、送信を許可する情報区分を設定します。パスワード・APIキーなどの秘密値はここに入力しません。</p>
-    {error&&<p className="notice" role="status">{error}</p>}
-    {!connections.length?<p>接続先が登録されていません。設定担当者が接続先を用意してから再取得してください。</p>:connections.map(connection=>{const selected=array(connection.classifications);return <div className="line" key={connection.id}><strong>{connection.label}</strong><p className="muted">{connection.kind} ／ {connection.destination} ／ {connection.billing}</p>{connection.available!==true&&<p className="notice">接続準備が必要です。区分と担当は先に登録できます。{['codex','claude','devin','agy','qoder'].includes(connection.id)&&<> 管理PCで <code>node scripts/setup-project-cli.mjs {connection.id}</code> を実行してください。</>}</p>}
-      {Object.entries(classifications).map(([id,label])=><label className="check" key={id}><input type="checkbox" disabled={busy||pending[connection.id]} checked={selected.includes(id)} onChange={event=>{const next=event.target.checked?[...selected,id]:selected.filter(value=>value!==id);void save(connection,next);}}/>{label}</label>)}</div>;})}
+  async function save(){
+    if(!edit||!changed.length||stale||pending||busy)return;
+    setPending(true);setMessage('');
+    try{
+      await request('orchestration/connections',{body:{id:connection.id,classifications:selected,previous:edit.previous}});
+      onSaved(connection.id,selected);setEdit(null);setMessage('送信許可を保存しました。');
+    }catch(cause){setMessage(cause.message);}
+    finally{
+      setPending(false);
+      if(document.activeElement===document.body)group.current?.focus();
+    }
+  }
+  return <fieldset className="connection-policy" disabled={busy||pending}>
+    <legend tabIndex={-1} ref={group}>{connection.label}</legend>
+    <p className="muted">{connection.kind} ／ {connection.destination} ／ {connection.billing}</p>
+    {connection.available!==true&&<p className="notice">接続準備が必要です。区分と担当は先に登録できます。{['codex','claude','devin','agy','qoder'].includes(connection.id)&&<> 管理PCで <code>node scripts/setup-project-cli.mjs {connection.id}</code> を実行してください。</>}</p>}
+    {Object.entries(classifications).map(([key,label])=><label className="check" key={key}>
+      <input type="checkbox" checked={selected.includes(key)} onChange={event=>toggle(key,event.target.checked)}/>{label}
+    </label>)}
+    {stale?<p className="notice" role="status">別の画面で許可が変更されました。保存済みの状態に戻して選び直してください。</p>:
+      changed.length>0&&<p role="status">未保存：{changed.map(key=>classifications[key]+(selected.includes(key)?' を許可':' の許可を解除')).join('、')}</p>}
+    {(stale||changed.length>0)&&<div className="review-actions">
+      <button type="button" disabled={!!stale} onClick={save}>{pending?'保存中…':'送信許可を保存'}</button>
+      <button type="button" onClick={()=>{setEdit(null);setMessage('');group.current?.focus();}}>保存済みに戻す</button>
+    </div>}
+    {message&&<p role="status">{message}</p>}
+  </fieldset>;
+}
+
+function ConnectionSettings({connections,onSaved,busy}){
+  return <section className="panel"><h2>接続先の公開区分</h2>
+    <p>送信許可は同じ公開区分の全プロジェクトに適用されます。接続先ごとに変更内容を確認して保存してください。パスワード・APIキーは入力しません。</p>
+    {!connections.length?<p>接続先が登録されていません。設定担当者が接続先を用意してから再取得してください。</p>:
+      connections.map(connection=><ConnectionPolicy key={connection.id} {...{connection,onSaved,busy}}/>)}
   </section>;
 }
 
@@ -179,12 +227,14 @@ function ModelPicker({label,connection,value,onChange}){
   const [filter,setFilter]=useState('');
   const options=modelsFor(connection),needle=filter.trim().toLowerCase();
   const matches=options.filter(model=>model.toLowerCase().includes(needle));
-  const shown=options.filter(model=>matches.includes(model)||model===value);
-  if(!options.length)return <p>{label}：接続先の既定</p>;
+  const shown=options.filter(model=>model!==connection?.defaultModel&&(matches.includes(model)||model===value));
+  const missing=value!=null&&!options.includes(value);
+  if(!options.length&&!missing)return <p>{label}：接続先の既定</p>;
   return <div className="model-picker">
     <label>{label}を絞り込む<input type="search" value={filter} onChange={e=>setFilter(e.target.value)} placeholder="モデル名で検索"/></label>
-    <label>{label}<select value={value??''} onChange={e=>onChange(e.target.value||null)}>
-      <option value="">{connection.defaultModel?'既定（'+connection.defaultModel+'）':'接続先の既定'}</option>
+    <label>{label}<select value={value===connection?.defaultModel?'':value??''} onChange={e=>onChange(e.target.value||null)}>
+      <option value="">{connection?.defaultModel?'既定（'+connection.defaultModel+'）':'接続先の既定'}</option>
+      {missing&&<option value={value} disabled>{value}（現在は選択不可）</option>}
       {shown.map(model=><option key={model} value={model}>{model}</option>)}
     </select></label>
     {needle&&!matches.length&&<small role="status">一致するモデルはありません。選択は保持されています。</small>}
@@ -349,14 +399,28 @@ function ProjectForm({connections,normalPermissionsReady,onCreated,onPolicyChang
   </form>;
 }
 
+function useSettingsFocus(editing,sectionRef){
+  const wasEditing=useRef(false);
+  useLayoutEffect(()=>{
+    if(wasEditing.current===editing)return;
+    wasEditing.current=editing;
+    const panel=sectionRef.current;
+    if(!panel||panel.closest('[hidden]'))return;
+    if(document.activeElement!==document.body&&!panel.contains(document.activeElement))return;
+    panel.focus({preventScroll:true});
+    panel.scrollIntoView({block:'start'});
+  },[editing,sectionRef]);
+}
 function ProjectModels({project,connections,busy,onSaved,sectionRef}){
   const [edit,setEdit]=useState(null),[saving,setSaving]=useState(false),[error,setError]=useState('');
   const [savedNotice,setSavedNotice]=useState('');
+  useSettingsFocus(!!edit,sectionRef);
   const permitted=availableFor(connections,project.classification);
   const connection=id=>connections.find(c=>c.id===id);
-  const modelValues=(routes,values)=>Object.fromEntries(Object.entries(routes).map(([role,id])=>[role,values?.[role]??defaultModel(connection(id))]));
-  const nextModels=edit?modelValues(edit.routes,edit.values):null;
-  const willRevoke=!!(edit&&project.normalPermissionId&&assignmentChanged(project.roles,modelValues(project.roles,project.roleModels),edit.routes,nextModels));
+  const review=reviewRouting(project,edit,permitted);
+  const {removed,outdated,canSave}=review??{};
+  const willRevoke=review?.changes.length>0&&!!project.normalPermissionId;
+  const routeLabel=(id,model)=>id?`${connection(id)?.label??id} ／ ${model??'接続先の既定'}`:'担当なし';
   function beginEdit(){
     setSavedNotice('');
     const previous={roles:project.roles,roleModels:project.roleModels??null,allowed:project.allowed};
@@ -373,17 +437,17 @@ function ProjectModels({project,connections,busy,onSaved,sectionRef}){
     });
   }
   async function save(){
+    if(!canSave||saving||busy)return;
     setSaving(true);setError('');
     try{
-      const roleModels=nextModels;
-      const allowed=[...new Set([...edit.previous.allowed.filter(id=>permitted.some(c=>c.id===id)),...Object.values(edit.routes)])];
+      const {roleModels,allowed}=review;
       const updated=await request(`orchestration/projects/${encodeURIComponent(project.id)}/routing`,{body:{roles:edit.routes,roleModels,allowed,previous:edit.previous}});
-      setSavedNotice(project.normalPermissionId&&!updated.normalPermissionId?'設定を保存し、通常実行を無効にしました。元の構成に戻しても、再度有効にするまでは実行できません。':'');
+      setSavedNotice(project.normalPermissionId&&!updated.normalPermissionId?'設定を保存し、通常実行を無効にしました。元の構成に戻しても、再度有効にするまでは実行できません。':'担当・モデル設定を保存しました。');
       onSaved(updated);setEdit(null);
     }catch(e){setError(e.message);}finally{setSaving(false);}
   }
-  return <section className="panel" id="project-models" tabIndex={-1} ref={sectionRef}><h3>担当・モデル設定</h3>{savedNotice&&!project.normalPermissionId&&<p role="status">{savedNotice}</p>}{edit?<fieldset disabled={saving||busy}>
-    <p>保存後に作る実行に適用されます。ここで担当に選んだ接続先を、このプロジェクトで使用します。</p>
+  return <section className="panel" id="project-models" tabIndex={-1} ref={sectionRef}><h3>担当・モデル設定</h3>{savedNotice&&<p role="status">{project.normalPermissionId?'担当・モデル設定を保存しました。':savedNotice}</p>}{edit?<fieldset disabled={saving||busy}>
+    <p>保存後に作る実行に適用されます。プロジェクト内のタブを切り替えても編集中の値は残ります。</p>
     <label className="check"><input type="checkbox" checked={!!edit.routes.instructor} onChange={e=>assign({instructor:e.target.checked?edit.routes.worker:null})}/>実装を「実装指示」と「実装」に分ける</label>
     {canApplyExecutionPreset(connections,project.classification,permitted.map(c=>c.id))&&<button type="button" onClick={()=>setEdit(old=>({...old,routes:{...old.routes,...presetRoles},values:{...old.values,...presetModels}}))}>Codex（gpt-6.2-sol）で計画・指示・レビュー、Devin（swe-2-medium）で実装</button>}
     {canApplyExecutionPreset(connections,project.classification,permitted.map(c=>c.id),opusPresetRoles)&&<button type="button" onClick={()=>setEdit(old=>({...old,routes:{...old.routes,...opusPresetRoles},values:{...old.values,...opusPresetModels}}))}>Opus（Claude Code）で計画し、Codex（gpt-6.2-sol）で指示・レビュー、Devin（swe-2-medium）で実装</button>}
@@ -391,12 +455,23 @@ function ProjectModels({project,connections,busy,onSaved,sectionRef}){
     {roles.filter(([r])=>Object.hasOwn(edit.routes,r)).map(([role,label])=><fieldset key={role}><legend>{label}</legend>
       <label>{label}の接続先<select value={edit.routes[role]} onChange={e=>assign({[role]:e.target.value})}>
         {!permitted.some(c=>c.id===edit.routes[role])&&<option value={edit.routes[role]} disabled>許可を確認してください</option>}
-        {permitted.map(c=><option key={c.id} value={c.id}>{c.label}</option>)}
+        {permitted.map(c=><option key={c.id} value={c.id}>{c.label}{!c.available?'（接続準備が必要）':''}</option>)}
       </select></label>
       <ModelPicker key={edit.routes[role]} label={label+'モデル'} connection={connection(edit.routes[role])} value={edit.values[role]??defaultModel(connection(edit.routes[role]))} onChange={v=>setEdit(old=>({...old,values:{...old.values,[role]:v}}))}/>
     </fieldset>)}
     {Object.values(edit.routes).some(id=>!project.allowed.includes(id))&&<p className="notice" role="status">保存すると、このプロジェクトの許可先に {Array.from(new Set(Object.values(edit.routes).filter(id=>!project.allowed.includes(id)))).map(id=>connection(id)?.label??id).join('、')} を追加します。</p>}
-    {willRevoke&&<p className="notice" role="status">この変更を保存すると通常実行が無効になります。進行中の依頼も以降の操作が止まります。</p>}{error&&<p role="status">{error}</p>}<button type="button" disabled={Object.values(edit.routes).some(id=>!permitted.some(c=>c.id===id))} onClick={save}>担当・モデル設定を保存</button> <button type="button" onClick={()=>setEdit(null)}>キャンセル</button>
+    {review.changes.length>0&&<div className="routing-review"><strong>保存する変更</strong>
+      <dl className="consent">{review.changes.map(role=><div key={role}><dt>{roleLabel(role)}</dt>
+        <dd>{routeLabel(edit.previous.roles[role],review.oldModels[role])} → {routeLabel(edit.routes[role],review.roleModels[role])}</dd>
+      </div>)}</dl>
+    </div>}
+    {removed.length>0&&<p className="notice">保存すると、送信が許可されていない接続先をこのプロジェクトの許可先から外します。対象は {removed.map(id=>connection(id)?.label??id).join('、')} です。</p>}
+    {willRevoke&&<p className="notice" role="status">この変更を保存すると通常実行が無効になります。進行中の依頼も以降の操作が止まります。</p>}
+    {outdated?<p className="notice" role="status">別の画面で設定が変更されました。入力を確認し、キャンセルして最新の設定から編集し直してください。</p>:
+      review.blocked.length?<p className="notice" role="status">{review.blocked.map(roleLabel).join('、')}の接続先に送信許可がありません。許可済みの接続先を選び直してください。</p>:
+      review.unavailable.length?<p className="notice" role="status">{review.unavailable.map(roleLabel).join('、')}のモデルが候補にありません。モデルを選び直してください。</p>:
+      <p role="status">{saving?'保存中…':canSave?'未保存の変更があります。':'設定は保存済みの内容と同じです。'}</p>}
+    {error&&<p role="status">{error}</p>}<div className="review-actions"><button type="button" className="primary" disabled={!canSave} onClick={save}>担当・モデル設定を保存</button><button type="button" onClick={()=>setEdit(null)}>キャンセル</button></div>
   </fieldset>:<button type="button" onClick={beginEdit}>担当・モデル設定を変更</button>}</section>;
 }
 
@@ -426,16 +501,23 @@ function NormalPermissionSettings({project,ready,busy,onSaved,sectionRef}){
 
 function ProjectFolderSettings({project,busy,onSaved}){
   const current=project.folder??null;
+  const sectionRef=useRef(null);
+  const [notice,setNotice]=useState('');
   const [editing,setEditing]=useState(false),[mode,setMode]=useState(current?.mode??(current?'existing':'')),[folder,setFolder]=useState(current?{mode:current.mode??'existing',path:current.path}:null),[trusted,setTrusted]=useState(current?.trusted===true),[saving,setSaving]=useState(false),[error,setError]=useState('');
   const [previous,setPrevious]=useState(null);
   function editBinding(remove=false){
+    setNotice('');
     setPrevious(current?.bindingId??null);setMode(remove?'':current?'existing':'');
     setFolder(!remove&&current?{mode:'existing',path:current.path}:null);
     setTrusted(!remove&&current?.trusted===true);setError('');setEditing(true);
   }
   const cancel=()=>setEditing(false);
-  const save=async()=>{if((mode&&!folder)||saving||busy)return;setSaving(true);setError('');try{const updated=await request(`orchestration/projects/${encodeURIComponent(project.id)}/folder`,{body:{folder:mode?{...folder,trusted}:null,previous}});onSaved(updated);setEditing(false);}catch(e){setError(e.message);}finally{setSaving(false);}};
-  return <section className="panel"><h3>管理PCのプロジェクトフォルダ</h3>{editing?<fieldset disabled={busy||saving}><ProjectFolderPicker mode={mode} setMode={setMode} folder={folder} setFolder={setFolder} trusted={trusted} setTrusted={setTrusted}/>{error&&<p role="status">{error}</p>}<button type="button" disabled={!!mode&&!folder} onClick={save}>{mode?(trusted?'保存して実行を許可':'保存（実行は許可しない）'):'フォルダを解除して実行許可を失効'}</button> <button type="button" onClick={cancel}>キャンセル</button></fieldset>:<>{current?<><p>登録先：<code>{current.root}/{current.path}</code></p><p>{current.trusted?'このフォルダは信頼済みです。承認した実行でのみアクセスできます。':'このフォルダは未信頼です。実行からのアクセスは許可されません。'}</p></>:<p>フォルダは登録されていません。</p>}<button type="button" onClick={()=>editBinding()}>{current?'登録・信頼を変更':'フォルダを登録'}</button>{current&&<button type="button" onClick={()=>editBinding(true)}>解除して実行許可を失効</button>}</>}</section>;
+  useSettingsFocus(editing,sectionRef);
+  const stale=editing&&previous!==(current?.bindingId??null);
+  const canSave=!stale&&(mode?!!folder:!!current);
+  const save=async()=>{if(!canSave||saving||busy)return;setSaving(true);setError('');try{const updated=await request(`orchestration/projects/${encodeURIComponent(project.id)}/folder`,{body:{folder:mode?{...folder,trusted}:null,previous}});onSaved(updated);setNotice(mode?'フォルダ設定を保存しました。':'フォルダ登録を解除しました。');setEditing(false);}catch(e){setError(e.message);}finally{setSaving(false);}};
+  return <section className="panel" tabIndex={-1} ref={sectionRef}><h3>管理PCのプロジェクトフォルダ</h3>{notice&&<p role="status">{notice}</p>}{editing?<fieldset disabled={busy||saving}><ProjectFolderPicker mode={mode} setMode={setMode} folder={folder} setFolder={setFolder} trusted={trusted} setTrusted={setTrusted}/>
+    {stale?<p className="notice" role="status">フォルダの設定が変わりました。キャンセルして登録先を確認してください。</p>:!mode&&!current?<p className="muted">登録方法を選び、フォルダを確定してください。</p>:!mode&&current?<p className="notice">登録先の {current.path} を解除し、このフォルダへの実行許可を失効させます。</p>:null}{error&&<p role="status">{error}</p>}<button type="button" disabled={!canSave} onClick={save}>{!mode&&current?'フォルダを解除して実行許可を失効':trusted?'信頼済みとして保存':'フォルダを保存（未信頼）'}</button> <button type="button" onClick={cancel}>キャンセル</button></fieldset>:<>{current?<><p>登録先：<code>{current.root}/{current.path}</code></p><p>{current.trusted?'このフォルダは信頼済みです。承認した実行でのみアクセスできます。':'このフォルダは未信頼です。実行からのアクセスは許可されません。'}</p></>:<p>フォルダは登録されていません。</p>}<div className="review-actions"><button type="button" onClick={()=>editBinding()}>{current?'登録・信頼を変更':'フォルダを登録'}</button>{current&&<button type="button" onClick={()=>editBinding(true)}>解除して実行許可を失効</button>}</div></>}</section>;
 }
 
 function RunDisplayTabs({tabBase,view,onSelect}){
@@ -706,7 +788,26 @@ function useProjectReads(scope,refresh,explicitRefresh,start,onPending){
   };
 }
 
-function ProjectRuns({project,goalLimits,targetRunId,system,session,connections,normalPermissionsReady,refresh,explicitRefresh,busy,onModelsSaved,onRefreshProject,startBlock,refreshStatus}){
+function ProjectSettings({project,connections,normalPermissionsReady,busy,onSaved,modelsRef,permissionRef}){
+  const provider=id=>connections.find(c=>c.id===id);
+  return <div className="project-controls">
+    <section className="panel">
+      <h2>プロジェクト設定 <small>{project.name}</small></h2>
+      <p>{classifications[project.classification]??project.classification} ／ プロジェクトの許可先：{project.allowed.map(id=>provider(id)?.label??id).join('、')||'未設定'}</p>
+      <dl className="consent">{roles.filter(([role])=>Object.hasOwn(project.roles,role)).map(([role,label])=>{
+        const id=project.roles[role],c=provider(id);
+        return <div key={role}><dt>{label}</dt><dd>{c?.label??id} ／ {project.roleModels?.[role]??'接続先の既定'}
+          {!c||!array(c.classifications).includes(project.classification)?<strong>この公開区分への送信許可がありません</strong>:!c.available&&<strong>接続準備が必要です</strong>}
+        </dd></div>;
+      })}</dl>
+    </section>
+    <ProjectModels sectionRef={modelsRef} {...{project,connections,busy,onSaved}}/>
+    <NormalPermissionSettings sectionRef={permissionRef} ready={normalPermissionsReady} {...{project,busy,onSaved}}/>
+    <ProjectFolderSettings {...{project,busy,onSaved}}/>
+  </div>;
+}
+
+function ProjectRuns({project,goalLimits,targetRunId,system,session,connections,normalPermissionsReady,refresh,explicitRefresh,busy,onModelsSaved,onRefreshProject,startBlock,refreshStatus,modelsRef,permissionRef}){
   const [runs,setRuns]=useState(null),[selected,setSelected]=useState(targetRunId??null),[detail,setDetail]=useState(null),[error,setError]=useState(null),[creating,setCreating]=useState(false);
   const [listError,setListError]=useState(''),[detailError,setDetailError]=useState(''),[detailPending,setDetailPending]=useState(false);
   const storedDraft=useSyncExternalStore(session.subscribe,()=>session.read(project.id));
@@ -746,7 +847,6 @@ function ProjectRuns({project,goalLimits,targetRunId,system,session,connections,
     finally{setSavingDefaults(false);}
   }
   const inputRef=useRef(null);
-  const modelsRef=useRef(null),permissionRef=useRef(null);
   const normalEnabled=typeof project.normalPermissionId==='string'&&project.normalPermissionId.length>0;
   const normalRouteMatches=matchesExecutionPreset(project,presetRoles,presetModels)||matchesExecutionPreset(project,opusPresetRoles,opusPresetModels);
   const normalWorkspaceReady=project.normalWorkspaceReady===true;
@@ -829,7 +929,7 @@ function ProjectRuns({project,goalLimits,targetRunId,system,session,connections,
   const create=async event=>{event.preventDefault();setError(null);if(!task.trim())return setError('実行する内容を入力してください。');if(taskBytes>6000)return setError('本文を6000バイト以内に短くしてください。');setCreating(true);try{const value=await request(`orchestration/projects/${encodeURIComponent(project.id)}/runs`,{body:{task:task.trim(),...(cleanupSelection?{cleanupSelection}:{}),...(goalMode?{goalMode:true,...(callOptions.length?{goalMaxCalls:selectedMaxCalls}:{})}:{}),expectedFolderBinding:binding,expectedPermissionGeneration:project.permissionGeneration??0,...(folderTrusted?{folderAccess,stageAccess,...(hasFileActions?{stageFileActions}:{})}:{})}});if(typeof value?.id!=='string')throw Error('作成結果を確認できませんでした。');session.clearTextIfCurrent(project.id,draft,projectDraft(undefined,project));setCleanupDraft(null);rereadList();choose(value.id);}catch(cause){setError(cause.message);if(cause.status===409)onRefreshProject();}finally{setCreating(false);}};
   const runPanel=<>{error&&<p className="notice" role="status">{error}</p>}{listError&&<p role="status" className="notice">実行履歴を更新できませんでした。{listError} <button onClick={rereadList}>履歴を再取得</button></p>}{selected&&detailError&&<p role="status" className="notice">実行詳細を更新できませんでした。{detail&&'前回取得した記録を表示しています。'}{detailError} <button onClick={refreshSelectedDetail}>実行詳細を再取得</button></p>}{historyOrigin&&selected===historyOrigin&&<button type="button" className="return-list" onClick={returnToHistory}>‹ 実行履歴に戻る</button>}<RunDetail onReuse={reuse} hasInput={task.length>0} startBlock={projectStartBlock(system,{qualificationEligible:detail?.id===selected&&(detail?.qualificationEligible===true||(typeof project.normalPermissionId==='string'&&project.normalPermissionId.length>0&&detail?.normalPermissionEligible===true&&detail?.normalPermissionId===project.normalPermissionId))})} refreshStatus={refreshStatus} headingRef={headingRef} connections={connections} normalPermissionId={project.normalPermissionId} normalPermissionReady={normalPermissionsReady&&project.normalWorkspaceReady===true} key={selected} run={detail?.id===selected?detail:null} busy={busy||detailPending||!!detailError} onChanged={refreshSelectedDetail}/></>;
   if(targetRunId)return <>{!detail&&!detailError&&<p role="status">実行を読み込み中…</p>}{runPanel}</>;
-  return <><section className="panel"><h2>{project.name}</h2>{project.folder&&<p>管理PCのフォルダ：<code>{project.folder.root}/{project.folder.path}</code>（{folderTrusted?'信頼済み':'未信頼'}）</p>}<p>{classifications[project.classification]??project.classification} ／ 許可先：{array(project.allowed).map(id=>connections.find(connection=>connection.id===id)?.label??id).join('、')||'未設定'}</p><dl className="consent">{roles.filter(([r])=>Object.hasOwn(project.roles,r)).map(([role,label])=><div key={role}><dt>{label}</dt><dd>{connections.find(connection=>connection.id===project.roles?.[role])?.label??'未設定'} ／ {project.roleModels?.[role]??'接続先の既定'}</dd></div>)}</dl></section><ProjectModels sectionRef={modelsRef} project={project} connections={connections} busy={busy} onSaved={onModelsSaved}/><NormalPermissionSettings sectionRef={permissionRef} project={project} ready={normalPermissionsReady} busy={busy} onSaved={onModelsSaved}/><ProjectFolderSettings project={project} busy={busy} onSaved={onModelsSaved}/>
+  return <>
     <form className="panel start" onSubmit={create}><h2>依頼本文</h2>{canLoop&&<label className="check"><input type="checkbox" checked={goalMode} onChange={event=>session.update(project.id,{...draft,goalMode:event.target.checked})}/>ゴールまで進める</label>}
     {goalMode&&callOptions.length>0&&<label>この依頼の呼び出し上限<select value={selectedMaxCalls} onChange={event=>session.update(project.id,{...draft,goalMaxCalls:Number(event.target.value)})}>{callOptions.map(count=><option key={count} value={count}>{count}回</option>)}</select></label>}
     {goalMode&&<p className="muted">未達の項目を再実装・再レビューします。最長24時間、最大{goalLimits.maxRounds}周です。各回で接続先の利用枠を使います。判断が必要なときや、同じ原因で3回進展しないときは停止します。</p>}{folderNotice&&<p role="status">{folderNotice}</p>}{composeGuidance&&<div className="notice" role="status"><p>{composeGuidance.message} 承認内容は先に作成できます。</p>{composeGuidance.target?<button type="button" onClick={()=>openSetting(composeGuidance.target)}>{composeGuidance.target==='models'?'担当・モデル設定を開く':'通常実行の許可を開く'}</button>:<><a href="#system" target="_blank" rel="noopener noreferrer">システム管理を別のタブで確認</a> <button type="button" onClick={refreshStatus}>状態を再取得</button></>}</div>}<p>次の画面で内容を確認します。送信は承認後です。</p><label>実行したい内容<textarea ref={inputRef} value={task} onChange={event=>setTask(event.target.value)} /></label><p className="muted">{taskBytes} / 6000 バイト（UTF-8、前後の空白を除く）</p>{folderTrusted&&<fieldset><legend>フォルダへのアクセス上限</legend><label className="check"><input type="radio" name="folder-access" checked={folderAccess==='edit'} onChange={()=>setFolderAccess('edit')}/>{plannerCanEdit?'計画・実装の書き込みを選択可':'実装の書き込みを選択可'}</label><label className="check"><input type="radio" name="folder-access" checked={folderAccess==='read'} onChange={()=>setFolderAccess('read')}/>全工程を読み取りまでに制限</label><div className="stage-access"><h3>工程ごとのフォルダ権限</h3>{stageRoles.map(role=>{const allowed=folderAccess==='edit'?(writableProjectRole(role,plannerCanEdit)?['none','read','edit']:['none','read']):['none','read'];return <label key={role}>{roleLabel(role)}<select aria-label={`${roleLabel(role)}のフォルダ権限`} value={stageAccess[role]} onChange={event=>setStageAccess(role,event.target.value)}><option value="none">渡さない</option><option value="read">読み取り</option>{allowed.includes('edit')&&<option value="edit">読み取り・作成・更新</option>}</select></label>;})}</div>
@@ -843,6 +943,7 @@ function ProjectRuns({project,goalLimits,targetRunId,system,session,connections,
 }
 
 export function ProjectOrchestration({targetProjectId,targetRunId,session,refresh,explicitRefresh=0,busy,system,refreshStatus}){
+  const modelsRef=useRef(null),permissionRef=useRef(null);
   const [data,setData]=useState(null),[error,setError]=useState(null),[projectId,selectProject]=useState(()=>session.projectId),[generation,setGeneration]=useState(0);
   const setProjectId=id=>{session.projectId=id==='new'?null:id;selectProject(id);};
   const reload=()=>setGeneration(current=>current+1);
@@ -870,13 +971,16 @@ export function ProjectOrchestration({targetProjectId,targetRunId,session,refres
     setData(prev=>({...prev,connections:prev.connections.map(c=>c.id===id?{...c,classifications:classes}:c)}));
     reload();
   }
+  const updateProject=updated=>{setData(prev=>({...prev,projects:prev.projects.map(p=>p.id===updated.id?updated:p)}));reload();};
+  const settings=selected&&<ProjectSettings key={selected.id} project={selected} connections={data.connections} normalPermissionsReady={data.normalPermissionsReady} busy={busy||catalogPending||!!error} onSaved={updateProject} {...{modelsRef,permissionRef}}/>;
+  const legacyProjectRuns=<ProjectRuns goalLimits={data.goalLimits} targetRunId={targetRunId} onRefreshProject={reload} system={projectSystem} session={session} startBlock={projectStartBlock(projectSystem,{qualificationEligible:!!selected?.normalPermissionId&&selected?.normalWorkspaceReady===true})} refreshStatus={refreshStatus} key={selected?.id??'legacy'} project={selected} onModelsSaved={updateProject} {...{modelsRef,permissionRef}} connections={data.connections} normalPermissionsReady={data.normalPermissionsReady} refresh={refresh} explicitRefresh={explicit} busy={busy||catalogPending||!!error}/>;
   return <div className="project-desk">{targetRunId&&<a className="return-list" href="#list">‹ 依頼一覧に戻る</a>}<h1>{targetRunId?selected.name:'プロジェクト'}</h1>{error&&<p className="notice" role="status">{error} <button onClick={reload}>再取得</button></p>}
-    {selected?<>{!targetRunId&&<button onClick={()=>setProjectId(null)}>‹ プロジェクト一覧へ</button>}<ProjectRuns goalLimits={data.goalLimits} targetRunId={targetRunId} onRefreshProject={reload} system={projectSystem} session={session} startBlock={projectStartBlock(projectSystem,{qualificationEligible:!!selected.normalPermissionId&&selected.normalWorkspaceReady===true})} refreshStatus={refreshStatus} key={selected.id} project={selected} onModelsSaved={updated=>{setData(prev=>({...prev,projects:prev.projects.map(p=>p.id===updated.id?updated:p)}));reload();}} connections={data.connections} normalPermissionsReady={data.normalPermissionsReady} refresh={refresh} explicitRefresh={explicit} busy={busy||catalogPending||!!error}/></>:
+    {selected?<>{!targetRunId&&<button onClick={()=>setProjectId(null)}>‹ プロジェクト一覧へ</button>}{targetRunId?<>{settings}{legacyProjectRuns}</>:<ProjectWorkspace key={selected.id} project={selected} settings={settings} legacy={legacyProjectRuns} onRefresh={reload}/>}</>:
       creating?<>{data.projects.length>0&&<button onClick={()=>setProjectId(null)}>‹ プロジェクト一覧へ</button>}
         <ProjectForm key="registration" connections={data.connections} busy={busy} onPolicyChange={updatePolicy} normalPermissionsReady={data.normalPermissionsReady} onReconcile={()=>{selectProject(null);reload();}} onCreated={project=>{
           setData(prev=>({...prev,projects:[project,...prev.projects.filter(p=>p.id!==project.id)]}));setProjectId(project.id);reload();
         }}/></>:
       <section className="panel"><h2>登録済みプロジェクト</h2><button className="primary" onClick={()=>setProjectId('new')}>新しいプロジェクト</button><ul>{data.projects.map(p=><li key={p.id}><button onClick={()=>setProjectId(p.id)}>{p.name}</button> <small>{classifications[p.classification]}</small></li>)}</ul></section>}
-    <details id="connection-settings" className="panel project-settings"><summary>接続先の設定と送信許可</summary><ConnectionSettings connections={data.connections} busy={busy} onSaved={reload}/><div id="connection-settings-return"/></details>
+    <details id="connection-settings" className="panel project-settings"><summary>接続先の設定と送信許可</summary><ConnectionSettings connections={data.connections} busy={busy||catalogPending||!!error} onSaved={updatePolicy}/><div id="connection-settings-return"/></details>
   </div>;
 }

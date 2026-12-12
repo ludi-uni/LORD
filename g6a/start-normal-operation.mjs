@@ -80,12 +80,25 @@ process.on('exit',lock.release);for(const sig of ['SIGINT','SIGTERM','SIGBREAK']
 // registration.mjs is optional: the screen's "AIに接続" prepares the Codex environment. An owner file
 // may still register work targets (repositories, tests, acceptance) or its own environment.
 const file=path.join(root,'registration.mjs'),registration=fs.existsSync(file)?(await import(pathToFileURL(file).href)).default:{};
+const freshDatabase=!fs.existsSync(path.join(root,'state.sqlite'));
 const dbCore=new Core(root);
 const core=normalOperation(dbCore,{registration,setup:connectionSetup({root})});
 const {loadOrchestrationFactory}=await import('./orchestration-connections.mjs');
 const {migrateOrchestration}=await import('./project-orchestration.mjs');
 migrateOrchestration(dbCore);
 core.projectOrchestration=(await loadOrchestrationFactory())(dbCore);
+
+// Existing data folders retain their original schema. Only initialize an empty installation.
+if(freshDatabase||dbCore.q("SELECT 1 FROM sqlite_schema WHERE name='project_workspace_schema' AND type='table'")){
+  const {projectWorkspace,migrateProjectWorkspace}=await import('./project-workspace.mjs');
+  if(freshDatabase){
+    const {migrateGoalSchema}=await import('./goal-migrations.mjs');
+    migrateGoalSchema(dbCore.db);
+    migrateProjectWorkspace(dbCore.db);
+  }
+  core.projectWorkspace=projectWorkspace(dbCore,core.projectConsultation);
+  assert.ok(core.projectWorkspace,'プロジェクトの保存形式を確認できません。データフォルダーを確認してください。');
+}
 
 const app=appFor(origin,null,core,{requestUiRoot,localWithoutPairing:true});
 serve({hostname:host,port,fetch:app.fetch},()=>{

@@ -3,11 +3,13 @@ import {createProjectSession} from './project-session.mjs';
 import {projectQuarantined} from './orchestration-status.mjs';
 import React,{useCallback,useEffect,useRef,useState,useId,useSyncExternalStore} from 'react';
 import {createDraftStore} from './drafts.mjs';
+import {localDraftRows,resolveLocalDraft,matchesDraftRequest} from './local-drafts.mjs';
 import {createRoot} from 'react-dom/client';
 import {Boundary} from '../boundary';
 import {api,query,checked,requestId,recordId,approvalDiff,frozenPayload,readyBinding,types,isTransientReadFailure,watchTransientReadRecovery,sourceRequestReference,matchesSourceRequest,validSavedSpecificationChoice} from './client.mjs';
 import {fundingLabels,includedOnly} from '../../g4b/codex-funding.mjs';
 import {WorkspaceRequest} from './workspace-request.jsx';
+import {requestStep,retainedSelectionChange} from './workspace-steps.mjs';
 import {RetainedCaseEditor,RetainedExamplesSummary,retainedExamples} from './retained-case-editor.jsx';
 import {ProjectRunList} from './project-run-list.jsx';
 import {detailComposer,openSystemFromSpec,systemSpecOrigin} from './detail-route.mjs';
@@ -105,7 +107,8 @@ function useReturnFocus(href,data) {
   useEffect(()=>{
     if(!href||!data||restored.current)return;
     restored.current=true;
-    const link=[...document.querySelectorAll('main a[href]')].find(a=>a.getAttribute('href')===href);
+    const link=[...document.querySelectorAll('main a[href]')].find(a=>a.getAttribute('href')===href)
+      ??[...document.querySelectorAll('main .request-title')].find(a=>a.dataset.request===new URLSearchParams(href.slice(1)).get('request'));
     if(link){link.focus({preventScroll:true});link.scrollIntoView({block:'nearest'});}
   },[href,data]);
 }
@@ -212,6 +215,9 @@ function ConnectionCard({connections:x,setup,reload}) {
   const [busy,B]=useState(false),[note,N]=useState(''),[agree,G]=useState(false),[funding,chooseFunding]=useState(null);
   const currentMode=setup?.fundingMode??includedOnly;
   const fundingChanged=funding&&funding.previous!==currentMode;
+  const selectedMode=fundingChanged?currentMode:funding?.mode??currentMode;
+  const pendingFunding=selectedMode!==currentMode;
+  const fundingInput=useRef(null);
   if(!x||!validConnection(x.consultation))return null;
   const c=x.consultation,w=validConnection(x.workspace)?x.workspace:null,ready=c.state==='ready',[what,next]=connectionReason[c.reason]??['接続の状態を確認できません。','接続確認を行ってください。'];
   const role=setup?.roles?.consultation,step=role?.step,detail=role?.reason?setupReason[role.reason]:null,back=ready?takeReturn():null;
@@ -230,7 +236,22 @@ function ConnectionCard({connections:x,setup,reload}) {
     ['実効権限と利用枠の確認',ready||step==='spend'?'done':step==='check'?'todo':'wait'],['追加支出なしの確認（あなた）',ready?'done':step==='spend'?'todo':setup.spendConfirmedAt?'done':'wait']]
     :[['LORDに接続','done'],['実行環境の準備',prep?'todo':'done'],['公式ログイン',ready?'done':login?'todo':prep?'wait':'unknown'],['接続確認',ready?'done':prep||login?'wait':'todo']];
   return <section className="panel connection" aria-labelledby="connection-title"><h2 id="connection-title">AIとの接続</h2>
-    {setup&&<><label>利用費用 <select aria-label="利用費用" disabled={busy} value={fundingChanged?currentMode:funding?.mode??currentMode} onChange={e=>{chooseFunding({mode:e.target.value,previous:currentMode});N('');}}>{Object.entries(fundingLabels).map(([mode,label])=><option key={mode} value={mode}>{label}</option>)}</select></label> <button disabled={busy||!funding||fundingChanged||funding.mode===currentMode} onClick={()=>run('funding',funding,'費用設定を変更しています…')}>費用設定を適用</button>{fundingChanged&&<p role="status">他の操作で費用設定が変わりました。現在の設定を確認して選び直してください。</p>}</>}
+    {setup&&<>
+      <label>利用費用 <select ref={fundingInput} aria-label="利用費用" aria-describedby="funding-description" disabled={busy} value={selectedMode} onChange={e=>{chooseFunding(e.target.value===currentMode?null:{mode:e.target.value,previous:currentMode});N('');}}>
+        {Object.entries(fundingLabels).map(([mode,label])=><option key={mode} value={mode}>{label}{mode==='paid'?'（現在は接続不可）':''}</option>)}
+      </select></label>
+      <div id="funding-description" role="status">
+        <p>適用中：{fundingLabels[currentMode]??'未確認'}{pendingFunding&&<> ／ 未適用：{fundingLabels[selectedMode]}</>}</p>
+        {selectedMode==='paid'?<p className="notice">この設定では追加課金の上限を保証できないため、Codex の接続確認が通りません。</p>:
+          selectedMode==='existing-credits'&&<p>利用枠に加え、既存のクレジットを消費できます。追加購入は許可しません。</p>}
+        {pendingFunding&&<p>適用後は接続と費用の確認をやり直す必要があります。</p>}
+        {fundingChanged&&<p>他の操作で費用設定が変わりました。現在の設定を確認して選び直してください。</p>}
+      </div>
+      <div className="review-actions">
+        <button disabled={busy||!pendingFunding} onClick={()=>run('funding',funding,'費用設定を変更しています…')}>費用設定を適用</button>
+        {pendingFunding&&<button disabled={busy} onClick={()=>{chooseFunding(null);N('');fundingInput.current?.focus();}}>適用中の設定に戻す</button>}
+      </div>
+    </>}
     {note&&<p role="status">{note}</p>}{ready?<><p><strong>相談の送信先：{c.label}</strong>（接続を確認済み{setup?.checkedAt?`・${format(setup.checkedAt)}`:''}）</p>{back&&<p><a className="button primary" href={back} onClick={()=>{try{sessionStorage.removeItem(returnKey);}catch{/* optional */}}}>相談に戻る</a></p>}<p className="muted">接続の確認は、送信や作業の承認ではありません。送信と承認は毎回あなたが行います。</p></>:<>
       <p role="status"><strong>{what}</strong></p><p>次にすること：{detail??next}</p>
       <ol className="steps">{steps.map(([label,st])=><li key={label} data-state={st}>{label} <small>{stepLabel[st]}</small></li>)}<li data-state="available">相談を始める <small>下書きできます（送信は接続後）</small></li></ol>
@@ -262,14 +283,32 @@ function consultationLength(text){
 }
 function ConsultationLimit({text}){
   const {bytes,over}=consultationLength(text);
-  return <p className={over?'notice':'muted'}>{text.length} / 1000 文字（UTF-16） · {bytes} / 2200 バイト（UTF-8）{over&&'。本文を保持しています。上限内に短くしてください。'}</p>;
+  return <>
+    <div id="consult-limit" className="muted">
+      <span>{text.length} / 1000 文字（UTF-16）</span>
+      <span>{bytes} / 2200 バイト（UTF-8）</span>
+    </div>
+    {over&&<p className="notice" role="alert">{text.length>1000?'文字数':'バイト数'}が上限を超えています。本文は保持しています。上限内に短くしてください。</p>}
+  </>;
 }
 function StartConsult({draft,setDraft,start,busy,canCreate,creationPending,ready,persisted,editor,takeOver,retryEditor,recovered,dismissRecovery}) {
   const editing=editor==='editing';
-  return <section className="panel start"><h2>新しい相談</h2><label>やりたいこと<textarea value={draft} readOnly={!editing} placeholder="例：CSVの列を並べ替える小さなツールを作りたい" onChange={e=>setDraft(e.target.value)}/></label>
-    <ConsultationLimit text={draft}/><DraftEditorNotice {...{editor,takeOver,retryEditor,recovered,dismissRecovery}}/>
-    <p className="muted">{ready===null?'ここに書いた本文はまだ送信されません。':ready?'次の画面で送信内容を確認してから送ります。この操作ではまだ送信されません。':'AIとの接続が済むまで送信はできませんが、相談を作って下書きを保存できます。'} 公開できる情報だけを書いてください。モデルやリポジトリはあとで決められます。</p>
-    <button className="primary" disabled={busy||creationPending||!canCreate||!editing||consultationLength(draft).over} onClick={start}>相談を始める</button>{creationPending&&<small role="status">作成済みの相談を確認中です。新しい本文は混ぜず、下の案内から再開または確認してください。</small>}{canCreate===false&&<small> 現在、新しい相談は作れません（保留中の作業が実行枠を使用中か、受付を確認できません）。</small>}{draft&&<small role="status">{persisted?'入力内容はこのブラウザーに保存されています。':'入力内容を保存できていません。ページを閉じる前に本文を控えてください。'}</small>}</section>;
+  const {over}=consultationLength(draft);
+  return <section className="panel start">
+    <h2>新しい相談</h2>
+    <label htmlFor="new-consult">やりたいこと</label>
+    <p id="consult-privacy" className="muted">公開できる情報だけを書いてください。モデルやリポジトリはあとで選べます。</p>
+    <textarea id="new-consult" aria-describedby="consult-privacy consult-limit consult-next" aria-invalid={over} value={draft} readOnly={!editing} placeholder="例：CSVの列を並べ替える小さなツールを作りたい" onChange={e=>setDraft(e.target.value)}/>
+    <ConsultationLimit text={draft}/>
+    <DraftEditorNotice {...{editor,takeOver,retryEditor,recovered,dismissRecovery}}/>
+    <p id="consult-next">{ready===false?'AIとの接続前でも下書きを作成できます。接続が済むまで送信はできません。':'ここではAIに送信されません。次の画面で送信内容を確認できます。'}</p>
+    <div className="start-actions">
+      <button className="primary" aria-describedby="consult-next" disabled={busy||creationPending||!canCreate||!editing||over} onClick={start}>相談を始める</button>
+      {draft&&<small role="status" className={persisted?'saved':'notice'}>{persisted?'このブラウザーに保存済み':'入力内容を保存できていません。ページを閉じる前に本文を控えてください。'}</small>}
+    </div>
+    {creationPending&&<small role="status">作成済みの相談を確認中です。新しい本文は混ぜず、下の案内から再開または確認してください。</small>}
+    {canCreate===false&&<small>現在、新しい相談は作れません（保留中の作業が実行枠を使用中か、受付を確認できません）。</small>}
+  </section>;
 }
 function AttentionRow({item:x,open,view}) {
   const kind=view??x.view??'other',t=x.target;
@@ -277,7 +316,7 @@ function AttentionRow({item:x,open,view}) {
   const heldError=x.views?.includes('held')&&x.views.includes('errors');
   const title=x.requestLabel||(!t.requestId?x.reason:(x.category==='arrived'?'納品された成果物':'名称未記録の依頼'));
   const label=kind==='held'?'保留':x.category==='arrived'?attentionStatus(x):status[x.stateKey]??attentionStatus(x);
-  const content=<><span className="attention-request">{title}</span><span className="attention-arrow" aria-hidden="true">›</span></>;
+  const content=<><span className={t.requestId?'attention-request':'attention-message'}>{title}</span><span className="attention-arrow" aria-hidden="true">›</span></>;
   return <article className="attention-row" data-view={kind}>
     <span className="attention-glyph" aria-hidden="true">{attentionViewGlyph[kind]??'·'}</span>
     <div className="attention-body">
@@ -291,14 +330,32 @@ function AttentionRow({item:x,open,view}) {
     </div>
   </article>;
 }
+function focusNewConsult(){
+  const input=document.getElementById('new-consult');
+  input?.focus({preventScroll:true});
+  input?.scrollIntoView({block:'center'});
+}
 function Home({refresh,reload,resume,resumeState,busy,open,startPanel,connections,setup}) {
   const a=useResource('attention?limit=3&offset=0','attention',refresh);
+  const initialLayout=useRef(true);
+  useEffect(()=>{
+    if(!initialLayout.current||(!a.data&&!a.error))return;
+    initialLayout.current=false;
+    // The inbox above the editor can push a resumed draft below the viewport.
+    if(document.activeElement?.id==='new-consult')document.activeElement.scrollIntoView({block:'center'});
+  },[a.data,a.error]);
   const changeToken=resumeState.previousToken;
   const c=useResource(changeToken?`changes?since=${changeToken}`:null,'changes',refresh),[allChanges,AC]=useState(false);
-  return <><div className="hero"><h1>ホーム</h1></div>
+  return <><div className="hero home-heading"><h1>ホーム</h1>
+    <button type="button" onClick={focusNewConsult}>相談欄へ</button>
+  </div>
+  <div className="home-work">
     <Load result={a} retry={reload}>{d=>{const attention=d.attention??[],counts=d.viewCounts??{},countFor=key=>Number.isSafeInteger(counts[key])?counts[key]:null;
       return <><nav className="attention-summary" aria-label="要対応の分類">{attentionViewKeys.map(key=><a key={key} href={'#'+key} data-view={key}><span>{attentionViews[key]}</span><strong>{countFor(key)===null?'—':`${countFor(key)}件`}</strong></a>)}</nav>
-      <section className="panel attention-focus"><h2>優先して確認 <small>{d.total??attention.length}件中 {attention.length}件を表示</small></h2>{!attention.length?<p>現在、優先して確認する項目はありません。</p>:attention.map((x,i)=><AttentionRow item={x} open={open} key={JSON.stringify([x.stateKey,x.category,x.target,i])}/>)}</section></>;}}</Load>{startPanel}<ConnectionCard connections={connections} setup={setup} reload={reload}/>
+      <section className="panel attention-focus"><h2>優先して確認 <small>{d.total??attention.length}件中 {attention.length}件を表示</small></h2>{!attention.length?<p>現在、優先して確認する項目はありません。</p>:attention.map((x,i)=><AttentionRow item={x} open={open} key={JSON.stringify([x.stateKey,x.category,x.target,i])}/>)}</section></>;}}</Load>
+    {startPanel}
+  </div>
+  <ConnectionCard connections={connections} setup={setup} reload={reload}/>
     <section className="panel"><h2>前回からの変化</h2><button disabled={busy||['created','comparison','saving'].includes(resumeState.kind)} onClick={resume}>{['created','comparison'].includes(resumeState.kind)?'今回の利用は記録済み':'今回の利用を記録して確認'}</button>
       {resumeState.kind==='saving'?<p role="status">基準を記録しています…</p>:resumeState.kind==='created'?<p role="status">今回の利用を基準として記録しました。次回の利用時から、記録された変化を確認できます。</p>:changeToken?<Load result={c} retry={reload}>{d=>{const changes=d.changes??[],visible=allChanges?changes:changes.slice(0,3);return <><p>前回の基準：{format(d.baseline?.at)}。記録 {changes.length} 件。</p><p className="muted">{d.coverage==='partial'?'記録の一部に未確認があるため、表示は確認できた範囲です。':'記録に基づく範囲のみ表示します。記録のない変化は判定できません。'}</p>{!changes.length?<p>前回の基準以降、記録された変化はありません。</p>:visible.map((x,i)=><p key={i}>{stage[x.kind]??x.kind} · {format(x.observedAt)} <small>{x.target.id}</small></p>)}{changes.length>3&&<button type="button" aria-expanded={allChanges} onClick={()=>AC(!allChanges)}>{allChanges?'変化を折りたたむ':`さらに ${changes.length-3} 件の変化を表示`}</button>}</>;}}</Load>:<p className="muted">今回の利用を記録すると、前回の利用記録からの変化を確認できます。</p>}
     </section></>;
@@ -322,10 +379,58 @@ function AttentionPage({view,refresh,reload,open,offset,setOffset,returnHref}) {
   const focusPage=usePageFocus(view,offset,a,'main .attention-row .attention-primary');
   return <><div className="hero"><h1>{attentionViews[view]} {a.data?.viewCounts&&<small className="view-total">{a.data.total}件</small>}</h1></div><Load result={a} retry={reload}>{d=>{const rows=d.attention??[],ready=!!d.viewCounts;return <section className="panel attention-list" data-view={view}>{!ready?<p role="status">分類情報を読み込めません。ホームから全体を確認してください。</p>:!rows.length?<p>この分類に表示する記録はありません。</p>:rows.map((x,i)=><AttentionRow item={x} open={open} view={view} key={JSON.stringify([x.stateKey,x.category,x.target,i])}/>)}{ready&&<Pager value={d} offset={offset} set={next=>{focusPage(next);setOffset(next);}} limit={limit}/>}</section>;}}</Load></>;
 }
-function List({refresh,reload,act,busy,view,setView,returnHref,projectReturn,clearProjectReturn,createPanel}) {
+function LocalDrafts({drafts,draftStore,refresh,reload,busy,onResume,returnDialog}) {
+  const [expanded,expand]=useState(!!returnDialog),[pending,setPending]=useState(null),[error,setError]=useState(false);
+  const controller=useRef(null),back=useRef(returnDialog),summary=useRef(null);
+  const available=id=>recordId(id)&&drafts[id].trim()&&!draftStore.resultFor(id);
+  const ids=Object.keys(drafts).filter(available);
+  const needsDialogs=ids.some(id=>id!=='new');
+  const dialogs=useResource(expanded&&needsDialogs?'dialogs':null,'dialogs',refresh);
+  const rows=expanded?localDraftRows(drafts,draftStore.resultFor,dialogs.data):[];
+  useEffect(()=>()=>controller.current?.abort(),[]);
+  useEffect(()=>{
+    if(!back.current||needsDialogs&&!dialogs.data&&!dialogs.error)return;
+    const target=summary.current?.parentElement.querySelector('[data-return-draft]')??summary.current;
+    back.current=null;
+    if(document.activeElement===document.body||document.activeElement===document.querySelector('main'))target?.focus();
+  },[dialogs.data,dialogs.error,needsDialogs]);
+  async function resume(id){
+    if(controller.current||busy)return;
+    if(id==='new'){onResume(id);return;}
+    const ac=new AbortController();
+    controller.current=ac;
+    setPending(id);setError(false);
+    try{
+      const request=await resolveLocalDraft(id,ac.signal,query);
+      if(ac.signal.aborted||location.hash!=='#list')return;
+      if(!draftStore.snapshot().drafts[id]?.trim()||draftStore.resultFor(id)){setError(true);return;}
+      onResume(id,request);
+    }catch{if(!ac.signal.aborted)setError(true);}
+    finally{if(controller.current===ac){controller.current=null;setPending(null);}}
+  }
+  if(!ids.length)return null;
+  return <details className="local-drafts" open={expanded} onToggle={e=>{
+    expand(e.currentTarget.open);
+    if(!e.currentTarget.open){controller.current?.abort();controller.current=null;setPending(null);setError(false);}
+  }}>
+    <summary ref={summary}>このブラウザーの下書き</summary>
+    {expanded&&<>
+      <p className="muted">下書きを選ぶと元の入力欄に戻ります。AIには送信されません。</p>
+      {rows.map(({id,preview})=><button key={id} type="button" disabled={busy} aria-disabled={!!pending} data-return-draft={id===returnDialog||undefined} onClick={()=>resume(id)}>
+        <span>{preview}</span><small>{id==='new'?'ホーム':`会話 · ${id.slice(-8)}`}</small>
+      </button>)}
+      {pending&&<p role="status">元の依頼を確認しています…</p>}
+      {needsDialogs&&!dialogs.data&&!dialogs.error&&<p role="status">会話を確認しています…</p>}
+      {dialogs.data&&!rows.length&&<p role="status">現在開ける会話の下書きはありません。</p>}
+      {dialogs.error?<p role="alert">会話の一覧を取得できません。<button type="button" onClick={reload}>会話を再取得</button></p>:
+        error&&<p role="alert">元の依頼を確認できませんでした。再試行するには下書きを選び直してください。</p>}
+    </>}
+  </details>;
+}
+function List({refresh,reload,act,busy,view,setView,returnHref,projectReturn,clearProjectReturn,createPanel,draftPanel,workspace}) {
   const {offset,query:search,identity:filter,archived}=view,limit=8;
   const [typed,S]=useState(search),[name,N]=useState(null),[notice,M]=useState(null),[pageShift,P]=useState(false);
-  const identityFilter=useRef(null),listNotice=useRef(null),renameInput=useRef(null),pendingRenameFocus=useRef(null);
+  const searchInput=useRef(null),identityFilter=useRef(null),listNotice=useRef(null),renameInput=useRef(null),pendingRenameFocus=useRef(null);
   const filtering=!!(search||filter),a=useResource(filtering?'requests/search':`requests?limit=${limit}&offset=${offset}&archived=${archived?1:0}`,'requests',refresh,
     filtering?{query:search,identity:filter,archived,limit,offset}:null);
   useReturnFocus(returnHref?.startsWith('#request=')?returnHref:null,a.data);
@@ -341,17 +446,18 @@ function List({refresh,reload,act,busy,view,setView,returnHref,projectReturn,cle
   const cancelRename=()=>{const id=name?.id;if(id)restoreRenameFocus(id);N(null);};
   const update=patch=>{clearProjectReturn();N(null);M(null);P(false);setView(prev=>({...prev,offset:0,...(Object.hasOwn(patch,'offset')?{}:{projectRunOffset:0}),...patch}));};
   const manage=(body,target,onSuccess)=>act(async()=>{await api('requests/manage',{body});if(onSuccess)onSuccess();else N(null);M(target);},'変更結果を確認できません。状態を再取得してください。');
-  return <><h1>{archived?'アーカイブ済みの依頼':'依頼一覧'}</h1>{createPanel}<form className="filters" role="search" onSubmit={e=>{e.preventDefault();update({query:typed.trim()});}}>
-    <label>依頼を検索<input type="search" value={typed} maxLength={120} onChange={e=>{S(e.target.value);N(null);}} placeholder="依頼名・目的・依頼ID"/></label>
-    <button type="submit">検索</button><label>通常の依頼の識別方法<select ref={identityFilter} value={filter} onChange={e=>update({identity:e.target.value,query:typed.trim()})}><option value="">すべて</option>{Object.entries(identity).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>
-    {(filtering||typed)&&<button type="button" onClick={()=>{S('');update({query:'',identity:''});}}>条件をクリア</button>}
+  return <><header className="list-header"><h1>{archived?'アーカイブ済みの依頼':'依頼一覧'}</h1>{createPanel}</header>
+    {draftPanel}
+    <form className="filters request-filters" role="search" onSubmit={e=>{e.preventDefault();update({query:typed.trim()});}}>
+    <div className="request-search-control"><label>依頼を検索<input ref={searchInput} type="search" value={typed} maxLength={120} onChange={e=>{S(e.target.value);N(null);}} placeholder="依頼名・目的・依頼ID"/></label><button type="submit">検索</button></div><label>通常の依頼の識別方法<select ref={identityFilter} value={filter} onChange={e=>update({identity:e.target.value,query:typed.trim()})}><option value="">すべて</option>{Object.entries(identity).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>
+    {(filtering||typed)&&<button type="button" onClick={()=>{S('');searchInput.current?.focus();update({query:'',identity:''});}}>条件をクリア</button>}
     {(archived||a.data?.management)&&<button type="button" disabled={busy} onClick={()=>update({archived:!archived,query:typed.trim()})}>{archived?'通常の依頼を表示':'アーカイブ済みを表示'}</button>}</form>
     {notice&&<p ref={listNotice} tabIndex={-1} className="notice" role="status">「{notice.title}」 ({notice.id.slice(-10)}) を{notice.action==='archive'?'アーカイブしました。アーカイブ済みの一覧から戻せます。':notice.action==='restore'?'アーカイブから戻しました。':'変更しました。'}</p>}{pageShift&&<p className="notice" role="status">表示できる最後のページへ移動しました。</p>}
     {!archived&&filter&&<p className="muted">識別方法で絞り込んでいる間は、通常の依頼だけを表示します。 <button type="button" onClick={()=>{update({identity:''});identityFilter.current?.focus();}}>プロジェクトの依頼を再表示</button></p>}
     {!archived&&!filter&&<ProjectRunList key={projectReturn?.href??''} search={search} refresh={refresh} returnHref={projectReturn?.href} openRun={event=>openProjectRunFromList(event,view)} offset={view.projectRunOffset??0} setOffset={offset=>setView(prev=>({...prev,projectRunOffset:offset}))}/>}
     <h2>{archived?'アーカイブ済みの通常の依頼':'通常の依頼'} {!filtering&&a.data&&<small className="view-total">{a.data.total}件</small>}</h2>
     <Load result={a} retry={reload}>{d=>{const rows=d.requests,canOrganize=rows.some(r=>r.canOrganize===true);return <>{filtering&&<p role="status">{search&&<>「{search}」の</>}検索結果 <strong>{d.total}件</strong></p>}{canOrganize&&<p className="muted">アーカイブしても作業や承認は続きます。必要になれば、アーカイブ済みの一覧から戻せます。</p>}
-    {!rows.length&&<p className="notice" role="status">{filtering?archived?'条件に一致するアーカイブ済みの依頼はありません。検索条件を変えるか、条件をクリアしてください。':'条件に一致する通常の依頼はありません。検索条件を変えるか、条件をクリアしてください。':archived?'アーカイブ済みの依頼はありません。上の「通常の依頼を表示」で一覧に戻れます。':'通常の依頼はまだありません。上の「新しい相談を始める」から相談を作成できます。'}</p>}{rows.map(r=><article key={r.id} className="panel compact"><a href={viewHref(r.id)}>{r.title??'名称未記録の依頼'}</a><p>{status[r.state.key]??'状態未確定'} · {identity[r.identity]} · {r.id.slice(-10)} {r.relationKinds?.map(k=>` · ${relation[k]??k}`)}</p>
+    {!rows.length&&<p className="empty-list" role="status">{filtering?archived?'条件に一致するアーカイブ済みの依頼はありません。検索条件を変えるか、条件をクリアしてください。':'条件に一致する通常の依頼はありません。検索条件を変えるか、条件をクリアしてください。':archived?'アーカイブ済みの依頼はありません。上の「通常の依頼を表示」で一覧に戻れます。':'通常の依頼はまだありません。上の「新しい相談を始める」から相談を作成できます。'}</p>}{rows.map(r=><article key={r.id} className="panel compact request-list-item"><a className="request-title" data-request={r.id} href={viewHref(r.id,workspace?requestStep(r)?.tab:0)}>{r.title??'名称未記録の依頼'}</a><p>{status[r.state.key]??'状態未確定'} · {identity[r.identity]} · {r.id.slice(-10)} {r.relationKinds?.map(k=>` · ${relation[k]??k}`)}</p>
     {r.canOrganize===true&&<><button disabled={busy} onClick={()=>manage({action:archived?'restore':'archive',id:r.id},{action:archived?'restore':'archive',title:r.title??'名称未記録の依頼',id:r.id})}>{archived?'アーカイブから戻す':'アーカイブする'}</button>{name?.id===r.id?<form onSubmit={e=>{e.preventDefault();if(!busy&&name.title.trim())manage({action:'rename',id:r.id,title:name.title.trim()},{action:'rename',title:name.title.trim(),id:r.id},()=>{N(null);restoreRenameFocus(r.id);});}}><label>依頼名<input ref={renameInput} readOnly={busy} value={name.title} maxLength={120} onChange={e=>N({id:r.id,title:e.target.value})} onKeyDown={e=>{if(e.key==='Escape'&&!busy&&!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229){e.preventDefault();cancelRename();}}}/></label><button disabled={busy||!name.title.trim()}>保存</button> <button type="button" disabled={busy} onClick={cancelRename}>キャンセル</button></form>:<button type="button" data-rename-id={r.id} disabled={busy} onClick={()=>N({id:r.id,title:r.title??''})}>名前を変更</button>}</>}
     </article>)}<Pager value={d} offset={offset} limit={limit} set={next=>{focusPage(next);update({offset:next});}}/></>;}}</Load></>;
 }function recordsFor(plan) {
@@ -391,8 +497,19 @@ function ViewedDelivery({data,scope,request,plan,item,attempts,act,reload,busy})
   }
   return <div ref={content}>{attempts.get(key)==='unknown'&&!item.viewedAt&&<p role="status" className="notice">成果物は表示していますが、閲覧記録を確認できませんでした。<button disabled={busy} onClick={()=>act(retry,'閲覧記録を確認できません。状態を再取得してください。')}>閲覧記録を確認し、未記録なら記録する</button></p>}<p>成果物は閲覧用です。この画面から実行・適用はしません。</p>{Object.entries(data.files).map(([name,text])=><details key={name}><summary>{name}</summary>{typeof text==='string'?<pre><code>{text}</code></pre>:<Facts value={text}/>}</details>)}{Array.isArray(data.changes)&&<details><summary>変更記録</summary><Facts value={data.changes}/></details>}<details><summary>独立検収の証拠</summary><Facts value={data.verification??data.evidence??item.verification}/></details></div>;
 }
-function Detail({d,tab,planId,dialogRows,dialogLoadError,cap,store,act,open,navigate,reload,refresh,consult}) {
-  const [choice,C]=useState(null),[confirm,F]=useState(null),[carry,K]=useState(null),[discardEdit,DE]=useState(false),[editNotice,EN]=useState(''),[payload,File]=useState(null);
+function SpecificationDiff({previous,current,fields,dialogs}){
+  const revisions=current.source==='b3Draft'&&dialogs?.find(row=>row.id===current.dialogId)?.revisions;
+  const examples=version=>{
+    const proposal=revisions&&revisions.find(row=>row.rev===version.revision)?.proposal;
+    return proposal?retainedExamples(proposal):null;
+  };
+  const change=retainedSelectionChange(examples(previous),examples(current));
+  const differences=fields.map(k=>labels[k]??(k==='output'?'成果物':'未決定事項'));
+  if(change)differences.push(`納品テストに残す例（追加 ${change.added}件・解除 ${change.removed}件）`);
+  return <p>前版との差分：{differences.join('、')||'比較可能な項目に差分なし'}</p>;
+}
+function Detail({d,tab,planId,dialogRows,dialogLoadError,cap,store,act,open,navigate,reload,refresh,consult,resumeDialog}) {
+  const [choice,C]=useState(resumeDialog),[confirm,F]=useState(null),[carry,K]=useState(null),[discardEdit,DE]=useState(false),[editNotice,EN]=useState(''),[payload,File]=useState(null);
   const planDialog=planId&&cap&&(cap.recoveries?.find(r=>r.id===planId)?.dialog??dialogRows?.find(row=>row.project===planId)?.id);
   const composer=detailComposer(d.conversations,tab,planId,planDialog,choice??planDialog??store.specSession.dialogs.get(d.id),!!cap&&Array.isArray(dialogRows));
   const tabId=useId(), id=composer?.id;
@@ -438,17 +555,27 @@ function Detail({d,tab,planId,dialogRows,dialogLoadError,cap,store,act,open,navi
     });}catch(error){throw error?.lordMessage?error:Object.assign(Error('source editor unavailable'),{lordMessage:'元仕様は取得できましたが、編集状態を確認できませんでした。保存と編集状態を確認してから、もう一度添付してください。'});}
   }
   const hasSpecification=!!rev||d.specifications.some(s=>s.dialogId===id);
+  const nextStep=cap?.workspaceRequest?requestStep(d):null;
   const workspaceDraftReady=cap?.workspaceRequest===true&&cap.workspacePreview!==true&&rev?.workspaceReady===true;
   const releasedForOtherRequests=info?.sendBlocked==='released-for-other-requests';
   const loadingConversation=!!composer&&(!Array.isArray(dialogRows)||!cap);
   const carryEditable=!!carry&&!store.busy&&!carry.nextId&&!carry.unknown&&(editing||info?.workspaceDraftLocked),carryBytes=carry?new TextEncoder().encode(carry.text).length:0,canCarrySameRequest=d.identity==='explicit'&&(!cap?.selectedPlanDialog||info?.canCarrySameRequest===true);
   const closeCarry=()=>{returnToCarry.current=true;K(null);};
-  const consultationLabel=sending?'応答を待っています':dialogLoadError?'会話を取得できません':loadingConversation?'会話の状態を確認中':releasedForOtherRequests?'保留中（別依頼用に実行枠を解放済み）':info?.workspaceDraftLocked?'計画は承認待ちです':blocked?'接続の確認が必要':canSend?(info.turns.length?'返信を確認・相談を続ける':'最初のメッセージを入力できます'):'今は送信できません';
+  const consultationLabel=sending?'応答を待っています':dialogLoadError?'会話を取得できません':loadingConversation?'会話の状態を確認中':releasedForOtherRequests?'保留中（別依頼用に実行枠を解放済み）':info?.workspaceDraftLocked?'計画は承認待ちです':blocked?'接続の確認が必要':canSend?(info.turns.length?'返信を確認・相談を続ける':text.trim()?'下書きを確認してから送信できます':'最初のメッセージを入力できます'):'今は送信できません';
   const select=id=>{store.specSession.dialogs.set(d.id,id);C(id);F(null);K(null);};
   // Refresh can remove the selected conversation and fall back to another one.
   // A form opened for the former conversation must never submit for the latter.
   useEffect(()=>{selectedDialog.current=id;F(null);K(null);EN('');DE(false);SC(null);},[id]);
   const watchComposer=tab===0&&!!id&&!releasedForOtherRequests&&!info?.workspaceDraftLocked&&(sending||canSend||blocked||heldHere);
+  const focusDraft=useRef(resumeDialog);
+  useEffect(()=>{
+    if(!focusDraft.current||loadingConversation||watchComposer&&editor==='pending')return;
+    const target=focusDraft.current;
+    focusDraft.current=null;
+    if(id===target&&tab===0&&(document.activeElement===document.body||document.activeElement===document.querySelector('main'))){
+      (messageInput.current??consultationStatus.current)?.focus();
+    }
+  },[loadingConversation,watchComposer,editor,id,tab]);
   useEffect(()=>{
     if(watchComposer)return store.draftStore.watchEditor(id);
   },[store.draftStore,id,watchComposer]);
@@ -588,36 +715,39 @@ function Detail({d,tab,planId,dialogRows,dialogLoadError,cap,store,act,open,navi
     if(editOutdated&&!discardEdit&&document.activeElement===document.body)staleEditHeading.current?.focus();
   },[editOutdated,discardEdit]);
   const localPlanReason=({ 'spec-incomplete':'計画にできる仕様版がまだありません。相談または仕様を見直してください。','existing-plan':'この依頼には既に計画があります。確認・作り直しの可否は現在の計画によります。','improvement-draft':'改善元との関係と、新しい仕様版を確認してください。','identity-unconfirmed':'依頼への所属を確認できません。'})[planReason];
-  return <><header className="heading"><p className="eyebrow">{identity[d.identity]} · {d.id.slice(-10)}</p><h1>{d.title??'名称未記録の依頼'}</h1><p ref={consultationStatus} tabIndex={-1} role="status">{heldHere&&tab===0?'作業は保留・相談を見直せます':d.state.key==='consult'?consultationLabel:status[d.state.key]??'状態未確定'}</p></header>
+  return <><header className="heading"><p className="eyebrow">{identity[d.identity]} · {d.id.slice(-10)}</p><h1>{d.title??(d.state.key==='consult'&&d.conversations.length===1&&d.conversations[0].turns.length===0?'新しい相談':'名称未記録の依頼')}</h1><p ref={consultationStatus} tabIndex={-1} role="status">{heldHere&&tab===0?'作業は保留・相談を見直せます':d.state.key==='consult'?consultationLabel:nextStep?.tab===2?'計画の確認が必要です':status[d.state.key]??'状態未確定'}</p></header>
     {!!d.unsettled.length&&<div role="status" className="notice">この依頼に外部結果が未確定の処理が {d.unsettled.length} 件あります。再送しません。<a href="#system">影響と保守を確認</a></div>}
     {!!d.membershipIssues.length&&<p className="notice">一部の所属・関係を確認できないため、推測で結び付けていません。</p>}
     {d.relations.length>0&&<div className="links">{d.relations.filter(r=>requestId(r.toRequestId)).map((r,i)=><a key={i} href={viewHref(r.toRequestId)}>{relation[r.kind]??'関連依頼'} · {r.toRequestId.slice(-10)}</a>)}</div>}
-    <div ref={tabList} className="tabs" role="tablist" aria-label="依頼の情報">{tabs.map((t,i)=><button role="tab" aria-selected={i===tab} aria-controls={tabId+'-panel'} id={tabId+i} tabIndex={i===tab?0:-1} key={t} onClick={()=>jump(i)} onKeyDown={e=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();const n=e.key==='Home'?0:e.key==='End'?4:(i+(e.key==='ArrowLeft'?4:1))%5;jump(n);document.getElementById(tabId+n)?.focus();}}>{t}</button>)}</div>
+    <div ref={tabList} className="tabs request-tabs" role="tablist" aria-label="依頼の情報">{tabs.map((t,i)=><button role="tab" aria-selected={i===tab} aria-controls={tabId+'-panel'} id={tabId+i} tabIndex={i===tab?0:-1} key={t} onClick={()=>jump(i)} onKeyDown={e=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();const n=e.key==='Home'?0:e.key==='End'?4:(i+(e.key==='ArrowLeft'?4:1))%5;jump(n);document.getElementById(tabId+n)?.focus();}}>{t}</button>)}</div>
     <Boundary key={tab} label={tabs[tab]}><section id={tabId+'-panel'} role="tabpanel" aria-labelledby={tabId+tab} tabIndex={0} className="panel">
+    {tab===0&&nextStep&&!confirm&&<div className="workspace-next">
+      <span>{nextStep.message}</span><a className="button primary" href={scopedHref(nextStep.tab)}>{nextStep.label}</a>
+    </div>}
     {tab===0&&<>{!composer?(planId?<p role="status">{!dialogLoadError&&(!Array.isArray(dialogRows)||cap===null)?'選択した計画の会話を確認しています…':'選択した計画に対応する会話を確認できません。'} <a href={viewHref(d.id,0)}>この依頼の相談を開く</a></p>:<p>この依頼に公開された会話はありません。</p>):<>
       {d.conversations.length>1&&<label>会話を選択<select value={id} onChange={e=>{select(e.target.value);if(planId&&e.target.value!==planDialog)navigate(d.id,0);}}>{d.conversations.map(x=><option key={x.id} value={x.id}>会話 {x.id.slice(-8)}</option>)}</select></label>}
       {heldHere&&<div className="notice" role="status"><p><strong>保留になった作業について、この会話で相談できます</strong></p><p>{heldSpec.data?.hold?.reason??'前回の記録を確認しています。'} {heldSpec.data?.hold?.external==='not-sent'?'作業依頼は送信されていません。':'作業結果は確認できていません。'} 元の試行は再送しません。</p>{heldSpec.data?.hold?.stage&&<p>最後の工程：{heldSpec.data.hold.stage}。{heldSpec.data.hold.testFailure}</p>}{heldSpec.data?<p>前回の仕様（第{heldSpec.data.revision}版）は、次の相談を送るときに一緒に送ります。仕様の再添付は不要です。</p>:heldSpec.error?<p>前回の仕様を取得できませんでした。<button onClick={reload}>再取得</button></p>:null}</div>}
       <div className="conversation">{composer.turns.map((t,i)=><div key={i}><p className="bubble you"><small>あなた</small>{t.input??'本文を提供できません'}</p><p className="bubble"><small>LORD</small>{(workspaceDraftReady&&i===composer.turns.length-1?t.reply?.replace(/\nLORD：仕様は未採用です。要求・判定例・期待値を確認してください。$/,''):t.reply)??'応答を提供できません'}</p></div>)}</div>
-      {hasSpecification&&!confirm&&<div className="notice" aria-label="次の操作">
+      {hasSpecification&&!confirm&&!nextStep&&<div className="notice" aria-label="次の操作">
         <p><strong>仕様案を確認できます</strong></p>
         <p>今までの会話をもとにした仕様案です。確認するだけでは、承認も作業の実行もされません。</p>
-        <a className="button primary" href={scopedHref(1)}>仕様案を確認する</a>
-        {(canSend||blocked)&&!sending&&<button type="button" disabled={store.busy} onClick={()=>messageInput.current?.focus()}>この会話で相談を続ける</button>}
+        <div className="review-actions"><a className="button primary" href={scopedHref(1)}>仕様案を確認する</a>
+        {(canSend||blocked)&&!sending&&<button type="button" disabled={store.busy} onClick={()=>messageInput.current?.focus()}>この会話で相談を続ける</button>}</div>
       </div>}
       {store.specSession.sendNotices.has(id)&&<p role="status">{store.specSession.sendNotices.get(id)}</p>}
       {!sending&&draftResult&&<p role="status">{draftResult==='sent'?'送信は完了しました。送信済みの本文が下書きに残っています。':'送信結果を確認できません。会話の記録を再取得して確認してください。'} 同じ下書きは再送しません。<button onClick={reload}>会話を再取得</button></p>}
-      {releasedForOtherRequests?<p>この依頼は保留中です。<a href={scopedHref(3)}>進捗で記録を確認し、別の依頼に仕様を引き継ぐ</a>ことができます。</p>:info?.workspaceDraftLocked?<p>この仕様には承認待ちの計画があります。<a href={scopedHref(2)}>計画を確認する</a>と、実行の承認や別の相談への引き継ぎを選べます。</p>:dialogLoadError?<p>会話を読み込めませんでした。<button onClick={reload}>再取得</button></p>:sending?<p role="status">送信処理中です。結果が出るまでお待ちください。</p>:loadingConversation?<p role="status">送信できるか確認しています…</p>:canSend||blocked||heldHere?(confirm&&canSend?<div className="notice"><h3 ref={reviewHeading} tabIndex={-1}>送信前に確認してください</h3><p>送信先：{preview()?'この独立Preview（外部AIには送信しません）':`${cap?.connections?.consultation?.label??'OpenAI Codex'}（LORDの相談用AI）`}</p>{cap?.connectionSetup&&<p>利用費用：{fundingLabels[confirm.fundingMode]}</p>}<p>公開できる情報だけが含まれているか確認してください。相談を送信しても、作業の実行は承認されません。</p><pre>{confirm.text}</pre>{confirm.source&&<details open><summary>一緒に送る前の依頼の仕様（{typeof confirm.source.dialogId==='string'&&`会話 ${confirm.source.dialogId.slice(-8)} ・ `}第{confirm.source.revision}版）</summary><Facts value={confirm.source}/></details>}{confirm.seq!==info.turns.length&&<p>会話が更新されました。本文の編集に戻り、送信内容を確認し直してください。</p>}<button className="primary" disabled={store.busy||confirm.id!==id||confirm.text!==text||confirm.seq!==info.turns.length} onClick={send}>この内容で送信</button> <button onClick={()=>{returnToMessage.current=true;F(null);}}>本文を編集</button></div>:<>
+      {releasedForOtherRequests?<p>この依頼は保留中です。<a href={scopedHref(3)}>進捗で記録を確認し、別の依頼に仕様を引き継ぐ</a>ことができます。</p>:info?.workspaceDraftLocked?<p>{nextStep?.tab===2?'計画の作成後は、この会話の仕様を変更できません。':<>この仕様には承認待ちの計画があります。<a href={scopedHref(2)}>計画を確認する</a></>}</p>:dialogLoadError?<p>会話を読み込めませんでした。<button onClick={reload}>再取得</button></p>:sending?<p role="status">送信処理中です。結果が出るまでお待ちください。</p>:loadingConversation?<p role="status">送信できるか確認しています…</p>:canSend||blocked||heldHere?(confirm&&canSend?<div className="notice"><h3 ref={reviewHeading} tabIndex={-1}>送信前に確認してください</h3><p>送信先：{preview()?'この独立Preview（外部AIには送信しません）':`${cap?.connections?.consultation?.label??'OpenAI Codex'}（LORDの相談用AI）`}</p>{cap?.connectionSetup&&<p>利用費用：{fundingLabels[confirm.fundingMode]}</p>}<p>公開できる情報だけが含まれているか確認してください。相談を送信しても、作業の実行は承認されません。</p><pre>{confirm.text}</pre>{confirm.source&&<details open><summary>一緒に送る前の依頼の仕様（{typeof confirm.source.dialogId==='string'&&`会話 ${confirm.source.dialogId.slice(-8)} ・ `}第{confirm.source.revision}版）</summary><Facts value={confirm.source}/></details>}{confirm.seq!==info.turns.length&&<p>会話が更新されました。本文の編集に戻り、送信内容を確認し直してください。</p>}<div className="review-actions"><button className="primary" disabled={store.busy||confirm.id!==id||confirm.text!==text||confirm.seq!==info.turns.length} onClick={send}>この内容で送信</button> <button onClick={()=>{returnToMessage.current=true;F(null);}}>本文を編集</button></div></div>:<>
         {heldHere&&!canSend&&!blocked&&<p role="status">下書きは作れますが、今は送信できません。前回の作業や実行枠の状態は進捗タブで確認できます。</p>}
         {blocked&&<div className="notice" role="status"><p><strong>AIとの接続が済んでいないため、まだ送信できません。</strong>{connectionReason[cap?.connections?.consultation?.reason]?.[0]??''}</p><p>入力は下書きとして残ります。<a href="#home" onClick={rememberReturn}>AIに接続する</a>（接続が済んだら、この相談に戻れます）</p></div>}
         {cap?.connections&&!cap.workspacePreview&&<div className="notice">{source?<><p ref={attachedInfo} tabIndex={-1}>添付する仕様：{source.goal}（{typeof source.dialogId==='string'&&`会話 ${source.dialogId.slice(-8)} ・ `}第{source.revision}版）</p>{!heldHere&&source.hold&&<p>{source.hold.reason}{source.hold.stage&&` 最後の工程：${source.hold.stage}。`}{source.hold.testFailure}</p>}{!heldHere&&source.state==='held'&&source.canResume!==false&&cap.workTargets?.automaticNew&&!rev&&<><p>前回の仕様で、新しい計画を作れます。前回の試行は再送せず、実行には新しい承認が必要です。</p><button type="button" disabled={store.busy} onClick={()=>act(async()=>{await api(`workspace-requests/${d.id}/resume-plan`,{body:{resumeFrom:{request:source.request,digest:source.digest},...(cap?.selectedPlanDialog===true&&id?{dialogId:id}:{})}});navigate(d.id,2);},'引き継ぎ計画を作れませんでした。添付を外して前回の仕様を添付し直すか、計画と承認に既存の計画がないか確認してください。')}>前回の仕様から計画を作る</button>{' '}</>}{!heldHere&&<button type="button" disabled={!editing||store.busy} onClick={()=>{const owner=store.draftStore.getEditorToken(id);void act(()=>setSource(null,owner,'form'),'添付を外せませんでした。現在のタブと保存状態を確認してください。');}}>添付を外す</button>}</>:<details><summary ref={attachSummary}>前の依頼の仕様を添付する（納品前でも可）</summary><label>元の依頼ID（完全なIDまたは末尾10桁）<input value={sourceId} aria-invalid={!!sourceError} aria-describedby={sourceError?tabId+'-source-error':undefined} readOnly={!editing||store.busy} onChange={e=>{const value=e.target.value.trim().toLowerCase(),reference=sourceRequestReference(value);sourceInput.current=value;S(value);SE(value&&!reference?'req- で始まる依頼ID全体か、末尾10桁（例：a1b2c3d4e5）を入力してください。':null);SC(null);F(null);}}/></label>{sourceError&&<p id={tabId+'-source-error'} className="notice" role="status">{sourceError}</p>}<button type="button" disabled={!editing||store.busy||!sourceRequestReference(sourceId)} onClick={attachSource}>仕様を添付（まだ送信しません）</button>{sourceChoices?.dialogId===id&&sourceChoices.request===sourceId&&<div className="notice"><p><strong>添付する会話を選んでください</strong></p><p>この依頼には複数の仕様があります。会話を選ぶまで添付しません。</p>{sourceChoices.choices.map(choice=><button type="button" key={`${choice.dialogId}:${choice.revision}`} disabled={!editing||store.busy} onClick={()=>chooseSource(choice)}>会話 {choice.dialogId.slice(-8)} ・ 第{choice.revision}版：{choice.goal}</button>)}</div>}</details>}</div>}
-        <DraftEditorNotice editor={editor} takeOver={()=>store.draftStore.takeOver(id)} retryEditor={()=>store.draftStore.retryEditor(id)} recovered={recovered} dismissRecovery={()=>store.draftStore.dismissRecovery(id)}/><label>{hasSpecification?'相談を続けるメッセージ（任意）':'相談メッセージ'}<textarea ref={messageInput} value={text} readOnly={!editing} onChange={e=>store.setDraft(id,e.target.value)}/></label><ConsultationLimit text={text}/><p className="muted">公開できる情報だけを記入してください。次の操作ではまだ送信されません。{(!text||store.persisted[id]===true)?'下書きはこのブラウザーに自動保存されます。':'このブラウザーでは下書きを保存できません。ページを閉じると失われます。'}</p><button className="primary" disabled={!!draftResult||!canSend||!editing||!text.trim()||consultationLength(text).over||store.busy||heldHere&&!heldSpec.data} onClick={()=>{store.specSession.sendNotices.delete(id);K(null);F({id,text,source,draftVersion:store.draftStore.capture(id),seq:info.turns.length,fundingMode:cap?.connectionSetup?.fundingMode??includedOnly});}}>送信内容を確認</button></>):<p className="muted">{heldHere?'現在は送信できません。前回の作業の状態や実行枠は進捗タブで確認できます。':'この会話は現在、送信できません。'}{rev?<><a href={scopedHref(1)}>保存された仕様を確認</a>できます。</>:'保存済みの会話は閲覧できます。'}</p>}
-      {!confirm&&!releasedForOtherRequests&&cap?.dialogLifecycle===true&&info&&<><button disabled={store.busy||(!editing&&!info.workspaceDraftLocked)} onClick={e=>{carryOpener.current=e.currentTarget;K(current=>current?.dialogId===id?current:{dialogId:id,text,agree:false});}}>新しい会話へ引き継ぐ</button>{carry&&<div className="notice">{carry.problem&&<p role="status">{carry.problem}</p>}<label>移す公開本文<textarea ref={carryInput} value={carry.text} readOnly={!carryEditable} disabled={store.busy} onChange={e=>K({...carry,text:e.target.value})}/></label><p className="muted">本文は 1000 文字（UTF-16）かつ 2200 バイトまでです。現在 {carry.text.length} 文字、{carryBytes} バイトです。</p>{carry.text.length>1000&&<p role="status">本文が文字数の上限を超えています。移す部分を選んでください。</p>}{carryBytes>2200&&<p role="status">本文が 2200 バイトを超えています。短くしてから引き継いでください。</p>}{canCarrySameRequest?<><label className="check"><input type="checkbox" checked={carry.agree} disabled={!carryEditable} onChange={e=>K({...carry,agree:e.target.checked})}/>同じ依頼として続ける</label><p>{carry.agree?'同じ依頼として会話を続けます。':'これは新しい依頼として相談を始めます。元の依頼・計画・承認は引き継ぎません。'}</p></>:<p>これは<strong>新しい依頼</strong>として相談を始めます。元の依頼・計画・承認は引き継ぎません。</p>}{cap?.selectedPlanDialog&&<p className="muted">「同じ依頼」を選べる場合だけ、依頼IDを維持します。計画がある会話は、新しい依頼として進めます。</p>}
+        <DraftEditorNotice editor={editor} takeOver={()=>store.draftStore.takeOver(id)} retryEditor={()=>store.draftStore.retryEditor(id)} recovered={recovered} dismissRecovery={()=>store.draftStore.dismissRecovery(id)}/><label>{hasSpecification?'相談を続けるメッセージ（任意）':'相談メッセージ'}<textarea ref={messageInput} aria-describedby="consult-limit" aria-invalid={consultationLength(text).over} value={text} readOnly={!editing} onChange={e=>store.setDraft(id,e.target.value)}/></label><ConsultationLimit text={text}/><p className="muted">公開できる情報だけを記入してください。次の操作ではまだ送信されません。{(!text||store.persisted[id]===true)?'下書きはこのブラウザーに自動保存されます。':'このブラウザーでは下書きを保存できません。ページを閉じると失われます。'}</p><button className="primary" disabled={!!draftResult||!canSend||!editing||!text.trim()||consultationLength(text).over||store.busy||heldHere&&!heldSpec.data} onClick={()=>{store.specSession.sendNotices.delete(id);K(null);F({id,text,source,draftVersion:store.draftStore.capture(id),seq:info.turns.length,fundingMode:cap?.connectionSetup?.fundingMode??includedOnly});}}>送信内容を確認</button></>):<p className="muted">{heldHere?'現在は送信できません。前回の作業の状態や実行枠は進捗タブで確認できます。':'この会話は現在、送信できません。'}{rev?<><a href={scopedHref(1)}>保存された仕様を確認</a>できます。</>:'保存済みの会話は閲覧できます。'}</p>}
+      {!confirm&&!releasedForOtherRequests&&cap?.dialogLifecycle===true&&info&&<><button className="carry-open" disabled={store.busy||(!editing&&!info.workspaceDraftLocked)} onClick={e=>{carryOpener.current=e.currentTarget;K(current=>current?.dialogId===id?current:{dialogId:id,text,agree:false});}}>新しい会話へ引き継ぐ</button>{carry&&<div className="notice">{carry.problem&&<p role="status">{carry.problem}</p>}<label>移す公開本文<textarea ref={carryInput} value={carry.text} readOnly={!carryEditable} disabled={store.busy} onChange={e=>K({...carry,text:e.target.value})}/></label><p className="muted">本文は 1000 文字（UTF-16）かつ 2200 バイトまでです。現在 {carry.text.length} 文字、{carryBytes} バイトです。</p>{carry.text.length>1000&&<p role="status">本文が文字数の上限を超えています。移す部分を選んでください。</p>}{carryBytes>2200&&<p role="status">本文が 2200 バイトを超えています。短くしてから引き継いでください。</p>}{canCarrySameRequest?<><label className="check"><input type="checkbox" checked={carry.agree} disabled={!carryEditable} onChange={e=>K({...carry,agree:e.target.checked})}/>同じ依頼として続ける</label><p>{carry.agree?'同じ依頼として会話を続けます。':'これは新しい依頼として相談を始めます。元の依頼・計画・承認は引き継ぎません。'}</p></>:<p>これは<strong>新しい依頼</strong>として相談を始めます。元の依頼・計画・承認は引き継ぎません。</p>}{cap?.selectedPlanDialog&&<p className="muted">「同じ依頼」を選べる場合だけ、依頼IDを維持します。計画がある会話は、新しい依頼として進めます。</p>}
         <button disabled={store.busy||carry.unknown||(!editing&&!info.workspaceDraftLocked)||carry.dialogId!==id||!carry.text.trim()||carry.text.length>1000||carryBytes>2200} onClick={continueCarry}>{carry.nextId?'引き継ぎを再開':'入力欄に移す（送信しない）'}</button> <button disabled={store.busy} onClick={closeCarry}>戻る</button></div>}</>}
-      {recovery?.kind==='verification-failed'&&<a href={scopedHref(1)}>この依頼の仕様を見直す</a>} 
+      {recovery?.kind==='verification-failed'&&<a href={scopedHref(1)}>この依頼の仕様を見直す</a>}
     </>}</>}
-    {tab===1&&<><h2>仕様の版</h2>{failed.map((v,i)=><div className="notice" key={i}><p>{failureText(v)}</p>{v.failedCriterion&&<p>確認した基準：{v.failedCriterion}</p>}{v.reason!=='environment-failure'&&<p>{specEditable?'要求や検収例を見直し、必要な変更は新しい仕様版として保存できます。':'保存された仕様と照らして確認してください。'}</p>}{composer&&<a href={scopedHref(0)}>相談に戻る</a>}</div>)}{!visibleSpecs.length&&<p>仕様の記録はありません。</p>}{visibleSpecs.map((s,i)=>{const prev=visibleSpecs.slice(0,i).findLast(x=>x.source===s.source&&x.dialogId===s.dialogId),diff=prev?['goal','output','requirements','constraints','open','acceptance'].filter(k=>JSON.stringify(prev[k])!==JSON.stringify(s[k])):[];return <details key={i} open={s.current||undefined}><summary>第{s.revision??'不明'}版 · 会話 {s.dialogId.slice(-8)} · {format(s.recordedAt)}</summary><p>{s.goal}</p><p>成果物：{s.output??'未確定'}</p><Facts value={s.requirements}/><p>{s.constraints}</p><p>{s.open}</p><details><summary>検収条件</summary><ConsentValue item={{key:'acceptance',status:s.acceptance?'present':'unknown',required:true,value:s.acceptance}}/></details>{prev&&<p>前版との差分：{diff.length?diff.map(k=>labels[k]??(k==='output'?'成果物':'未決定事項')).join('、'):'比較可能な項目に差分なし'}</p>}</details>;})}
+    {tab===1&&<><h2>仕様の版</h2>{failed.map((v,i)=><div className="notice" key={i}><p>{failureText(v)}</p>{v.failedCriterion&&<p>確認した基準：{v.failedCriterion}</p>}{v.reason!=='environment-failure'&&<p>{specEditable?'要求や検収例を見直し、必要な変更は新しい仕様版として保存できます。':'保存された仕様と照らして確認してください。'}</p>}{composer&&<a href={scopedHref(0)}>相談に戻る</a>}</div>)}{!visibleSpecs.length&&<p>仕様の記録はありません。</p>}{visibleSpecs.map((s,i)=>{const prev=visibleSpecs.slice(0,i).findLast(x=>x.source===s.source&&x.dialogId===s.dialogId),diff=prev?['goal','output','requirements','constraints','open','acceptance'].filter(k=>JSON.stringify(prev[k])!==JSON.stringify(s[k])):[];return <details key={i} open={s.current||undefined}><summary>第{s.revision??'不明'}版 · 会話 {s.dialogId.slice(-8)} · {format(s.recordedAt)}</summary><p>{s.goal}</p><p>成果物：{s.output??'未確定'}</p><Facts value={s.requirements}/><p>{s.constraints}</p><p>{s.open}</p><details><summary>検収条件</summary><ConsentValue item={{key:'acceptance',status:s.acceptance?'present':'unknown',required:true,value:s.acceptance}}/></details>{prev&&<SpecificationDiff previous={prev} current={s} fields={diff} dialogs={dialogRows}/>}</details>;})}
       {!edit&&info?.selectTestExamples&&<p>納品テストに残す例は「仕様を編集」で確認・変更できます。変更を保存してから計画に進んでください。</p>}
-      {!workspaceDraftReady&&rev?.valid===false&&typeof rev.issue==='string'&&rev.issue&&<p className="notice">計画を作る前に解消してください：{rev.issue}</p>}{showRetainedView&&<>{['existing','delivered'].includes(rev?.proposal?.target)&&<p className="muted">{rev.proposal.retainedRevision==='revise'?'この改修では、納品テストに残す例を見直します。':'この改修では、既存の納品テスト例を保持します。'}</p>}<RetainedExamplesSummary examples={retainedView}/></>} 
+      {!workspaceDraftReady&&rev?.valid===false&&typeof rev.issue==='string'&&rev.issue&&<p className="notice">計画を作る前に解消してください：{rev.issue}</p>}{showRetainedView&&<>{['existing','delivered'].includes(rev?.proposal?.target)&&<p className="muted">{rev.proposal.retainedRevision==='revise'?'この改修では、納品テストに残す例を見直します。':'この改修では、既存の納品テスト例を保持します。'}</p>}<RetainedExamplesSummary examples={retainedView}/></>}
       {editNotice&&<p className="notice" role="status">{editNotice}</p>}{edit&&!specEditable&&<section className="notice" role="status"><p>会話または計画の状態が変わり、この仕様の編集を続けられません。</p>{editChanged&&<details><summary>未保存の入力を確認</summary><Facts value={edit.proposal}/></details>}<button type="button" disabled={store.busy} onClick={()=>{if(editChanged&&!discardEdit)DE(true);else{DE(false);E(null);}}}>{discardEdit?'変更を破棄して閉じる':'編集を閉じる'}</button>{discardEdit&&<button type="button" onClick={()=>DE(false)}>入力の確認に戻る</button>}</section>}{specEditable&&<>{!edit?<button ref={editOpener} onClick={()=>{DE(false);EN('');E({dialogId:id,rev:rev.rev,proposal:structuredClone(rev.proposal),original:structuredClone(rev.proposal)});}}>仕様を編集</button>:editOutdated&&!discardEdit?<div className="notice" role="status"><p ref={staleEditHeading} tabIndex={-1}>第{edit.rev}版を編集中に、最新版が第{rev?.rev??'不明'}版になりました。{editChanged?'入力に変更があります。旧版の入力を必要に応じてコピーし、最新版から編集し直してください。':'入力に変更はありません。最新版へ切り替えて編集を続けてください。'}</p>{editChanged&&<details><summary>旧版への入力</summary><Facts value={edit.proposal}/></details>}<button disabled={store.busy||!rev?.proposal} onClick={()=>{DE(false);E({dialogId:id,rev:rev.rev,proposal:structuredClone(rev.proposal),original:structuredClone(rev.proposal),previous:editChanged?edit.proposal:null});}}>最新版へ切替</button> <button disabled={store.busy} onClick={()=>editChanged?DE(true):(returnToEdit.current=true,E(null))}>閉じる</button></div>:discardEdit?<div className="notice" role="status"><p>変更を破棄しますか？</p><button disabled={store.busy} onClick={()=>{DE(false);returnToEdit.current=true;E(null);}}>変更を破棄</button> <button autoFocus disabled={store.busy} onClick={()=>DE(false)}>戻って続ける</button></div>:<form onSubmit={e=>{e.preventDefault();void act(async()=>{if(edit.dialogId!==id||edit.rev!==rev.rev)return;await api(`dialogs/${id}/edit`,{body:{revision:edit.rev,proposal:edit.proposal}});EN('仕様を保存しました。最新版を確認してください。');returnToEdit.current=true;E(null);});}}><fieldset disabled={store.busy}>{edit.previous&&<details><summary>切り替え前の入力を確認</summary><Facts value={edit.previous}/></details>}{[['goal','目的'],['output','成果物'],['open','未決定事項']].map(([k,title])=><label key={k}>{title}<textarea autoFocus={k==='goal'} value={edit.proposal[k]??''} onChange={e=>E({...edit,proposal:{...edit.proposal,[k]:e.target.value}})}/></label>)}{Array.isArray(edit.proposal.requirements)&&edit.proposal.requirements.map((r,i)=><label key={r.id??i}>要求：{r.id??i+1}<textarea value={r.description??''} onChange={e=>E({...edit,proposal:{...edit.proposal,requirements:edit.proposal.requirements.map((item,n)=>n===i?{...item,description:e.target.value}:item)}})}/></label>)}{info.selectTestExamples&&<RetainedCaseEditor proposal={edit.proposal} onChange={proposal=>E({...edit,proposal})}/>}<button className="primary" disabled={edit.dialogId!==id||rev.rev!==edit.rev}>新しい仕様版を保存</button> <button type="button" onClick={()=>editChanged?DE(true):(returnToEdit.current=true,E(null))}>閉じる</button></fieldset></form>}</>}
       {!cap?.workspaceRequest&&<div><button disabled={!canPlan||!!edit||store.busy} onClick={()=>act(async()=>{await api(`dialogs/${id}/handoff`,{body:{revision:rev.rev}});navigate(d.id,2);})}>仕様から未承認の計画を作る</button>{!canPlan&&!canRecover&&<p className="muted">{localPlanReason??(cap?.developmentBlocked?<>実行には開発制限があります。 <a href="#system" onClick={openSystemFromSpec}>システムで停止理由を確認</a></>:'計画を作成できる状態か確認できません。')}</p>}
       {canRecover&&<><p>以前の計画・承認・納品を保持し、別の未承認計画を作ります。承認や実行は別の操作です。</p><button disabled={!!edit||store.busy} onClick={()=>act(async()=>{await api(`projects/${recovery.id}/recover`,{body:{dialog:id,revision:rev.rev,digest:recovery.digest}});navigate(d.id,2);})}>{recovery.kind==='improvement'?'改善用の未承認計画を作る':'新しい未承認計画を作る'}</button></>}</div>}
@@ -645,7 +775,7 @@ function Detail({d,tab,planId,dialogRows,dialogLoadError,cap,store,act,open,navi
         }}>成果物を見る</button>}
       {recovery?.kind==='improvement'&&recovery.id===p.id&&d.conversations.some(c=>c.id===recovery.dialog)&&<button disabled={store.busy} onClick={()=>act(async()=>{const n=checked(await api(`dialogs/${recovery.dialog}/fork`,{body:{}}),'created');navigate((await query('request-for-dialog/'+n.id,'resolved')).id,1);})}>この納品から改善の相談を始める</button>}
       <p>検収が保証しないこと：</p><Facts value={p.approval?.items.find(i=>i.key==='notVerified')?.value}/><p>{x.confirmedAt?'内容を確認した記録があります。':x.viewedAt?'閲覧は記録済みです。内容を確かめたら「確認しました」を押してください。':viewAttempt==='unknown'?'閲覧の記録を確認できていません。成果物の表示欄から閲覧記録を確認できます。':viewAttempt==='pending'||viewAttempt==='saved'?'閲覧記録を確認しています。記録が反映されると「確認しました」を押せます。':accessible?'まず「成果物を見る」で内容を開いてください。閲覧が記録されると「確認しました」を押せます。':'閲覧できる成果物を確認できないため、内容の確認を記録できません。'}</p><button disabled={store.busy||!x.viewedAt||!!x.confirmedAt} onClick={()=>act(()=>api(`deliveries/${x.id}/access`,{body:{digest:x.digest,action:'confirmed'}}))}>確認しました</button><p className="muted">確認記録は人間の検収・承認ではありません。</p></article>; }))}</>}
-    {cap?.workspaceRequest&&tab!==0&&<WorkspaceRequest key={JSON.stringify([d.id,id,planId])} id={d.id} dialogId={id} selectedPlanDialog={cap.selectedPlanDialog===true} canCreate={cap.dialogCanCreate} connection={cap.connections?.workspace} workTargets={cap.workTargets} workTargetReady={rev?.workTargetReady===true} workTargetIssue={rev?.workTargetIssue} workTargetKind={rev?.workTargetKind} deliverySource={source?.baselineSource??(source&&!source.kind?source:null)} consult={consult} preview={cap.workspacePreview} existingOnly={cap.workspaceExistingOnly} tab={tab} revision={(cap.workspacePreview?rev?.valid:rev?.workspaceReady||rev?.valid)?rev.rev:null} busy={store.busy||(tab===1&&!!edit)} {...{act,navigate,reload,refresh}}/>}
+    {cap?.workspaceRequest&&tab!==0&&<WorkspaceRequest key={JSON.stringify([d.id,id,planId])} id={d.id} dialogId={id} selectedPlanDialog={cap.selectedPlanDialog===true} canCreate={cap.dialogCanCreate} connection={cap.connections?.workspace} workTargets={cap.workTargets} workTargetReady={rev?.workTargetReady===true} workTargetIssue={rev?.workTargetIssue} workTargetKind={rev?.workTargetKind} deliverySource={source?.baselineSource??(source&&!source.kind?source:null)} consult={consult} preview={cap.workspacePreview} existingOnly={cap.workspaceExistingOnly} tab={tab} revision={(cap.workspacePreview?rev?.valid:rev?.workspaceReady||rev?.valid)?rev.rev:null} editingSpecification={tab===1&&!!edit} busy={store.busy||(tab===1&&!!edit)} {...{act,navigate,reload,refresh}}/>}
     </section></Boundary><details><summary>依頼の識別・所属根拠</summary><code>{d.id}</code><Facts value={d.membership.length?d.membership:d.source}/><Facts value={d.handovers}/></details></>;
 }
 function System({result,reload,open,refresh}) {return <><h1>システム管理</h1><Load result={result} retry={reload}>{({system:s})=>{const unsettled=Array.isArray(s.unsettled)?s.unsettled:[],unlinked=s.unlinkedUnknown??{},unlinkedCount=Number.isSafeInteger(unlinked.count)?unlinked.count:null,holdingSlot=Number.isSafeInteger(unlinked.holdingSlot)?unlinked.holdingSlot:null,needsMaintenance=unsettled.length>0||unlinkedCount===null||unlinkedCount>0,blockKind={quarantine:'隔離',qualification:'資格',resource:'実行枠',consent:'承認条件',unknown:'未確認'};
@@ -659,13 +789,21 @@ function System({result,reload,open,refresh}) {return <><h1>システム管理</
   {s.trialView&&recordId(s.trialView.id)&&<><h3>実行先の資格化試験</h3><p>{s.trialView.goal??'試験目的未記録'}</p><button onClick={()=>open(types[1],s.trialView.id)}>試験契約を確認</button><ExecutionBoundary value={s.trialView.executionBoundary}/><Progress records={s.trialView.observations??[]} progress={s.trialView.progress}/></>}
   </section><section className="panel"><h2>未確定の外部処理と保守</h2>{needsMaintenance?<><p>担当：{s.maintainer?.role??'設定なし'} ／ 緊急度：未確定</p><p>依頼等に紐づく記録 {unsettled.length} 件、紐づかない記録 {unlinkedCount===null?'未確認':`${unlinkedCount} 件`}。自動で再送・精算しません。</p>{unlinkedCount!==null&&unlinkedCount>0&&<p>紐づかない記録のうち、実行枠を保持している件数：{holdingSlot===null?'未確認':`${holdingSlot} 件`}</p>}<ul>{unsettled.map((r,i)=><li key={i}>{r.planId??r.dialogId??r.trialId??'記録'}：{r.holdsSlot?'枠を保持':'枠は保持していない'} · {format(r.observedAt)}</li>)}</ul><details><summary>保守担当向けの手順</summary><p>記録と影響を確認してから、別の保守手順に従ってください。この画面では資源の解放・再送・精算はできません。</p><ol><li>対象の依頼・試行と、実行枠の保持を照合してください。</li><li>送信境界・終端・外部側の結果を、権限のある担当者が確認してください。担当未設定なら所有者が担当を決めます。</li><li>証拠が揃うまでは再送・枠の手動解放・精算済みへの変更をしないでください。保守レビューと所有者承認は通常の実行承認と別です。</li></ol><details><summary>技術詳細：保守手順の参照先</summary><code>scripts/inspect-last-run.mjs</code> ／ <code>g2/local-recovery.mjs</code></details></details></>:<p>結果が未確定の外部処理の記録はありません。</p>}</section>
   </>}}</Load></>;}
+function draftOrigin(route){
+  const draft=history.state?.localDraft;
+  return route.page==='detail'&&location.hash===viewHref(route.id)&&draft?.request===route.id&&recordId(draft.dialog)
+    ?draft.dialog:null;
+}
 function App(){
   const [initialOrigin]=useState(()=>projectRunListOrigin(history.state,readRoute().page==='list'?'#list':location.hash));
   const [projectReturn,setProjectReturn]=useState(()=>readRoute().page==='list'?initialOrigin:null);
   const detailOrigin=useRef(initialOrigin);
   const [listView,setListView]=useState(()=>projectReturn?.view??{offset:0,query:'',identity:'',archived:false}),[categoryOffsets,setCategoryOffsets]=useState({});
   const systemOrigin=systemSpecOrigin(history.state,location.hash);
-  const [originList,setOriginList]=useState(null),[returnFocus,setReturnFocus]=useState(null);
+  const [originList,setOriginList]=useState(()=>{
+    const route=readRoute(),dialog=draftOrigin(route);
+    return dialog?{page:'list',request:route.id,dialog}:null;
+  }),[returnFocus,setReturnFocus]=useState(null);
   const [route,R]=useState(readRoute),[refresh,G]=useState(0),[sheet,H]=useState(null),[code,C]=useState(''),[busy,B]=useState(false),[error,E]=useState(null),[resumeState,RS]=useState({kind:'idle'}),[creation,CC]=useState(null);
   const [draftStore]=useState(()=>createDraftStore());
   const [projectSession]=useState(createProjectSession),[attempts]=useState(()=>approvalAttempts());
@@ -696,7 +834,10 @@ function App(){
   useEffect(()=>{const hash=e=>{
     if(e.newURL!==location.href)return;
     const old=new URL(e.oldURL).hash.slice(1),next=readRoute(),fromList=old==='list'||attentionViewKeys.includes(old);
-    if(fromList&&next.page==='detail')setOriginList({page:old,request:next.id,href:location.hash});
+    if(fromList&&next.page==='detail'){
+      const dialog=draftOrigin(next);
+      setOriginList({page:old,request:next.id,dialog,href:dialog?null:location.hash});
+    }
     const stored=projectRunListOrigin(history.state,next.page==='list'?'#list':location.hash);
     if(next.runId){
       detailOrigin.current=stored;
@@ -709,7 +850,14 @@ function App(){
     setReturnFocus(old.startsWith('request=')?old.split('&')[0].slice('request='.length):null);
     routeRef.current=location.hash;R(next);H(null);E(null);
   };window.addEventListener('hashchange',hash);return()=>window.removeEventListener('hashchange',hash);},[]);
-  const previousPage=useRef(null);
+  const previousPage=useRef(null),resumeHome=useRef(false);
+  function resumeDraft(dialog,request){
+    if(dialog==='new'){resumeHome.current=true;location.hash='home';return;}
+    // Keep the dialog selection across reloads without putting draft text in history or URLs.
+    const oldURL=location.href;
+    history.pushState({localDraft:{dialog,request}},'',viewHref(request));
+    window.dispatchEvent(new HashChangeEvent('hashchange',{oldURL,newURL:location.href}));
+  }
   useEffect(()=>{
     const page=JSON.stringify([route.page,route.id]);
     if(previousPage.current===page)return;
@@ -719,6 +867,8 @@ function App(){
       if(previousPage.current!==null)window.scrollTo(0,0);
     }
     previousPage.current=page;
+    if(resumeHome.current&&route.page==='home')focusNewConsult();
+    resumeHome.current=false;
   },[route.page,route.id,originList,returnFocus,projectReturn]);
   useEffect(()=>{if(route.page==='home')return draftStore.watchEditor('new');},[draftStore,route.page]);
   useEffect(()=>watchTransientReadRecovery({transient:transientSystemFailure,onRead:reload}),[transientSystemFailure,reload]);
@@ -782,11 +932,17 @@ function App(){
       {route.page==='detail'&&originList?.request===route.id&&<a className="return-list" href={'#'+originList.page}>‹ {attentionViews[originList.page]??'依頼一覧'}に戻る</a>}
       {route.page==='home'&&<Home {...{refresh,reload,open,busy,resumeState}} connections={caps?.connections} setup={caps?.connectionSetup} startPanel={<StartConsult persisted={persisted.new===true} draft={drafts.new??''} setDraft={v=>setDraft('new',v)} start={()=>begin((drafts.new??'').trim())} busy={busy} creationPending={!!creation} canCreate={caps?.dialogCanCreate} ready={!caps?null:!caps.connections||caps.connections.consultation.state==='ready'} editor={editors.new??'pending'} takeOver={()=>draftStore.takeOver('new')} retryEditor={()=>draftStore.retryEditor('new')} recovered={recovered?.new} dismissRecovery={()=>draftStore.dismissRecovery('new')}/>} resume={capture}/>}
       {attentionViewKeys.includes(route.page)&&<AttentionPage view={route.page} offset={categoryOffsets[route.page]??0} setOffset={v=>setCategoryOffsets(prev=>({...prev,[route.page]:v}))} returnHref={returnFocus===originList?.request&&route.page===originList?.page?originList.href:null} {...{refresh,reload,open}}/>}
-      {route.page==='list'&&<List createPanel={<div className="create">{caps?.consultationUnqualified&&<p role="status">環境の承認待ちです。相談を作成して入力欄に下書きできますが、まだCodexへ送信できません。</p>}<button className="primary" disabled={busy||!!creation||caps?.dialogCanCreate!==true} onClick={()=>begin('',null)}>新しい相談を始める</button>{caps?.dialogCanCreate===false&&<small>現在、新規相談の受付を確認できません。</small>}</div>} view={listView} setView={setListView} projectReturn={projectReturn} clearProjectReturn={()=>setProjectReturn(null)} returnHref={returnFocus===originList?.request&&originList?.page==='list'?originList.href:null} {...{refresh,reload,act,busy}}/>}
+      {route.page==='list'&&<List workspace={caps?.workspaceRequest} draftPanel={<LocalDrafts {...{drafts,draftStore,refresh,reload,busy}} onResume={resumeDraft} returnDialog={returnFocus===originList?.request?originList.dialog:null}/>} createPanel={<div className="create">{caps?.consultationUnqualified&&<p role="status">環境の承認待ちです。相談を作成して入力欄に下書きできますが、まだCodexへ送信できません。</p>}<button className="primary" disabled={busy||!!creation||caps?.dialogCanCreate!==true} onClick={()=>begin('',null)}>新しい相談を始める</button>{caps?.dialogCanCreate===false&&<small>現在、新規相談の受付を確認できません。</small>}</div>} view={listView} setView={setListView} projectReturn={projectReturn} clearProjectReturn={()=>setProjectReturn(null)} returnHref={returnFocus===originList?.request&&originList?.page==='list'?originList.href:null} {...{refresh,reload,act,busy}}/>}
       {route.page==='projects'&&<ProjectOrchestration key={route.runId?JSON.stringify([route.projectId,route.runId]):'projects'} targetProjectId={route.projectId} targetRunId={route.runId} session={projectSession} refresh={refresh} busy={busy} system={system.data?.system} explicitRefresh={explicitRefresh} refreshStatus={reloadExplicitly}/>}
       {route.page==='system'&&<>{systemOrigin&&<a className="return-list" href={systemOrigin}>‹ 依頼の仕様に戻る</a>}<System result={system} {...{reload,open,refresh}}/></>}
       {route.page==='invalid'&&<section className="panel"><h1>このURLを開けません</h1><a href="#list">依頼一覧に戻る</a></section>}
-      {route.page==='detail'&&<Load result={detail} retry={reload}>{({request})=><Detail key={request.id} d={request} tab={route.tab} planId={route.planId} dialogRows={dialogs.data} dialogLoadError={dialogs.error} cap={caps} store={{specSession,drafts,setDraft,busy,persisted,editors,recovered,draftStore}} consult={creation?undefined:(text,sourceRequest)=>begin(text,null,sourceRequest)} {...{act,open,reload,refresh,navigate:(id,t)=>{if(readRoute().id===route.id)navigate(id,t);}}}/>}</Load>}
+      {route.page==='detail'&&<Load result={detail} retry={reload}>{({request})=>{
+        const resumeDialog=draftOrigin(route);
+        if(resumeDialog&&!matchesDraftRequest(request,route.id,resumeDialog)){
+          return <p className="notice" role="alert">下書きの会話と依頼の対応を確認できません。依頼一覧から下書きを選び直してください。</p>;
+        }
+        return <Detail resumeDialog={resumeDialog} key={request.id} d={request} tab={route.tab} planId={route.planId} dialogRows={dialogs.data} dialogLoadError={dialogs.error} cap={caps} store={{specSession,drafts,setDraft,busy,persisted,editors,recovered,draftStore}} consult={creation?undefined:(text,sourceRequest)=>begin(text,null,sourceRequest)} {...{act,open,reload,refresh,navigate:(id,t)=>{if(readRoute().id===route.id)navigate(id,t);}}}/>;
+      }}</Load>}
       </Boundary>
     </>}
     {ready&&creation&&<section className="notice" role="status">{creation.stage==='complete'?<><p>相談を作成しました。</p><a href={viewHref(creation.request)}>作成した相談を開く</a> <button disabled={busy} onClick={()=>CC(null)}>確認済みとして新しい作成を許可する</button></>:creation.unknown?<><p>相談の作成結果を確認できません。自動で作り直していません。依頼一覧を確認してください。</p><a href="#list">依頼一覧で確認</a> <button type="button" disabled={busy} onClick={()=>{CC(null);E(null);}}>確認済みとして新しい作成を許可する</button></>:<><p>相談は作成済みです。{({seed:'下書きの保存',source:'引き継ぐ仕様の保存',resolve:'依頼への関連付け'})[creation.stage]??'作成後の確認'}を再開できます。再開には作成時の本文を使います。</p><button type="button" disabled={busy} onClick={()=>void resumeCreation()}>作成を再開</button> <a href="#list">依頼一覧で確認</a> <button type="button" disabled={busy} onClick={()=>{CC(null);E(null);}}>作成済みを確認して新しい作成に戻る</button><p className="muted">作成済みの相談は一覧に残ります。未完了の引き継ぎはここで終了します。</p></>}</section>}

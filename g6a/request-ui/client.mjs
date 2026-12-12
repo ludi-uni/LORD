@@ -37,14 +37,20 @@ export async function api(route,{body,signal}={}) {
   if(!/^[a-z][A-Za-z0-9_/?=&%-]*$/.test(route))throw new ApiError(400);
   const r=await fetch('/api/'+route,{cache:'no-store',credentials:'same-origin',redirect:'error',signal,
     ...(body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});
-  const consultation=body&&/^dialogs\/([a-zA-Z0-9_-]+)\/turn$/.exec(route);
+  const projectWorkspace=route.startsWith('project-workspace/');
+  const consultation=body&&(/^dialogs\/([a-zA-Z0-9_-]+)\/turn$/.test(route)||
+    /^project-workspace\/[a-zA-Z0-9_-]+\/sessions\/[a-zA-Z0-9_-]+\/turn$/.test(route));
   const receipt=consultation&&/^[0-9a-f-]{36}$/.test(body.request)?r.headers.get('X-LORD-Consultation'):null;
   if(!r.ok){
     const error=new ApiError(r.status,authChallenge(r.status,r.headers));
+    if(projectWorkspace){
+      const value=await r.json().catch(()=>null);
+      if(typeof value?.error==='string')error.message=value.error;
+    }
     error.approvalRefused=r.status===409&&r.headers.get('X-LORD-Approval')==='refused-before-dispatch';
     if(consultation){
       error.consultationOutcome=error.auth?'not-sent':'unknown';
-      if(r.status===409&&receipt==='not-sent '+body.request)error.consultationOutcome='not-sent';
+      if((projectWorkspace||r.status===409)&&receipt==='not-sent '+body.request)error.consultationOutcome='not-sent';
       if(r.status===409&&receipt==='reply-unavailable '+body.request)error.consultationOutcome='reply-unavailable';
     }
     throw error;
