@@ -12,6 +12,7 @@ import {normalOperation} from './normal-operation.mjs';
 import {connectionSetup} from './connection-setup.mjs';
 import {instanceLock} from './interrupted-work.mjs';
 import {requestUiIssue} from './request-ui-files.mjs';
+import {createDesktopSettings} from './desktop-settings.mjs';
 
 // LORD_PHASE1_ROOT / LORD_PHASE1_PORT exist for isolated tests only; the defaults are the owner's
 // non-production location. LORD_NO_OPEN=1 keeps the browser closed (tests, headless use).
@@ -19,8 +20,12 @@ const host='127.0.0.1',port=Number(process.env.LORD_PHASE1_PORT??4798),origin=`h
 assert.ok(Number.isSafeInteger(port)&&port>1024&&port!==4796,'invalid non-production port');
 const local=fs.realpathSync(process.env.LOCALAPPDATA),root=process.env.LORD_PHASE1_ROOT?fs.realpathSync(process.env.LORD_PHASE1_ROOT):path.join(local,'LORD-Phase1');
 assert.equal(process.platform,'win32');
+const standard=port===4798&&root===path.join(local,'LORD-Phase1');
+const autoStart=process.argv[2]==='--startup-minimized'||process.argv[2]==='--startup-browser';
+if(autoStart&&!standard)throw Error('Windows の自動起動には通常の保存先とポート 4798 を使用してください。');
+const showBrowser=process.env.LORD_NO_OPEN!=='1'&&process.argv[2]!=='--startup-minimized';
 const requestUiRoot=path.join(root,'ui'),url=`${origin}/request-ui/`;
-const openBrowser=target=>{if(process.env.LORD_NO_OPEN!=='1')spawn('cmd.exe',['/d','/c','start','""',target],{detached:true,stdio:'ignore',windowsHide:true}).unref();};
+const openBrowser=target=>{if(showBrowser)spawn('cmd.exe',['/d','/c','start','""',target],{detached:true,stdio:'ignore',windowsHide:true}).unref();};
 
 // This is deliberately a Windows system utility rather than a shell command.  A TCP connection
 // only proves that *something* accepted it; netstat supplies the owning PID before we make an
@@ -100,14 +105,16 @@ if(freshDatabase||dbCore.q("SELECT 1 FROM sqlite_schema WHERE name='project_work
   assert.ok(core.projectWorkspace,'プロジェクトの保存形式を確認できません。データフォルダーを確認してください。');
 }
 
+core.desktop=createDesktopSettings({db:dbCore.db,root,port,standard});
 const app=appFor(origin,null,core,{requestUiRoot,localWithoutPairing:true});
 serve({hostname:host,port,fetch:app.fetch},()=>{
+  core.desktop.start();
   // Only recover interrupted work once this instance owns both the data folder and listener.
   core.projectOrchestration.recoverInterrupted();
   const recovered=core.interruptedWork.recover({holdActive:true});
   if(recovered.length)console.log(`前回終了時の作業記録を確認しました（${recovered.length}件）。自動で再送はしません。`);
   console.log(`LORDを起動しました： ${url}`);
-  console.log('ブラウザーを自動で開きます。このウィンドウを閉じるとLORDは終了します（作業中の依頼も止まります）。');
+  console.log((showBrowser?'ブラウザーを自動で開きます。':'ブラウザーは自動で開きません。')+'このウィンドウを閉じるとLORDは終了します（作業中の依頼も止まります）。');
   openBrowser(url);
 }).on('error',err=>{
   if(err.syscall!=='listen')throw err;

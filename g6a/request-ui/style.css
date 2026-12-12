@@ -197,6 +197,11 @@
 .project-workspace-row-button[aria-pressed=true] { color: var(--accent); }
 .project-workspace-inline-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .project-workspace-transcript { max-height: 420px; overflow: auto; }
+.windows-settings > section { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.windows-settings .check { display: flex; align-items: center; gap: 8px; min-height: 40px; }
+.windows-settings .check input { margin: 0; width: 18px; height: 18px; }
+.windows-settings .review-actions { margin-top: 12px; }
+.windows-settings [role=status] { color: var(--accent); }
 .directory-heading, .directory-search, .directory-row, .history-result, .history-tools {
   display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap;
 }

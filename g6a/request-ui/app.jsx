@@ -16,6 +16,7 @@ import {ProjectRunList} from './project-run-list.jsx';
 import {detailComposer,openSystemFromSpec,systemSpecOrigin} from './detail-route.mjs';
 import {readProjectRunRoute,projectRunListOrigin,openProjectRunFromList} from './project-run-route.mjs';
 import {ProjectOrchestration,ParallelSettings} from './project-orchestration.jsx';
+import {WindowsSettings} from './windows-settings.jsx';
 import './style.css';
 
 const tabs=['会話','仕様','計画と承認','進捗','成果物'];
@@ -785,7 +786,7 @@ function Detail({d,tab,planId,dialogRows,dialogLoadError,cap,store,act,open,navi
 }
 function System({result,reload,open,refresh}) {return <><h1>システム管理</h1><Load result={result} retry={reload}>{({system:s})=>{const unsettled=Array.isArray(s.unsettled)?s.unsettled:[],unlinked=s.unlinkedUnknown??{},unlinkedCount=Number.isSafeInteger(unlinked.count)?unlinked.count:null,holdingSlot=Number.isSafeInteger(unlinked.holdingSlot)?unlinked.holdingSlot:null,needsMaintenance=unsettled.length>0||unlinkedCount===null||unlinkedCount>0,blockKind={quarantine:'隔離',qualification:'資格',resource:'実行枠',consent:'承認条件',unknown:'未確認'};
   const protectedRun=projectQuarantined(s);
-  return <><ParallelSettings refresh={refresh} legacyBusy={s.localSlot?.state==='occupied'}/>{protectedRun&&<section className="panel" aria-labelledby="quarantine-heading">
+  return <><WindowsSettings refresh={refresh}/><ParallelSettings refresh={refresh} legacyBusy={s.localSlot?.state==='occupied'}/>{protectedRun&&<section className="panel" aria-labelledby="quarantine-heading">
     <h2 id="quarantine-heading">プロジェクト実行が停止している理由</h2>
     <p>{s.localSlot?.state==='free'?'従来の実行枠は空いています。 ':''}過去の外部処理に対する保護設定が有効なため、通常実行が許可されていないプロジェクトは開始できません。</p>
     <p>管理者が対象の試行と接続先アカウントの処理履歴・利用明細を照合し、再開できる範囲を判断します。</p>
