@@ -1,6 +1,8 @@
 import {isAbsolute} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {cliCatalog,cliModels,cliAvailable,invokeCli} from './orchestration-cli.mjs';
+import {discoverModels} from './cli-models.mjs';
+import {attachModelCatalog} from './model-catalog.mjs';
 
 const maxBytes=128*1024;
 const boundedText=(v,n)=>typeof v==='string'&&v.trim()&&v.length<=n;
@@ -28,7 +30,7 @@ async function chatCompletion(c,prompt,{signal}){
 }
 
 // Only the host operator can install executable adapters. Browser input selects registered IDs.
-export function buildConnections(extra=[],cliModelCatalog={}){
+export function buildConnections(extra=[],cliModelCatalog={},{root,discover=discoverModels}={}){
   if(!cliModelCatalog||typeof cliModelCatalog!=='object'||Array.isArray(cliModelCatalog)||Object.keys(cliModelCatalog).some(k=>!Object.hasOwn(cliModels,k)))throw Error('CLIモデル一覧を確認してください。');
   function modelList(values,defaultModel){
     if(!Array.isArray(values)||values.length>256||values.some(v=>!boundedText(v,120)||v!==v.trim()||v.startsWith('-')||/[\u0000-\u001f\u007f]/.test(v)))throw Error('モデル候補を確認してください。');
@@ -41,6 +43,9 @@ export function buildConnections(extra=[],cliModelCatalog={}){
     models:modelList(cliModelCatalog[c.id]??cliModels[c.id],c.id==='codex'?'gpt-6.2-sol':null),defaultModel:c.id==='codex'?'gpt-6.2-sol':null,billing:c.billing??'CLIに設定した契約・利用枠',version:c.version??'1',
     runtimeSerialized:true,available:()=>cliAvailable(c.id),invoke:(prompt,ctx)=>invokeCli(c.id,prompt,ctx)
   }]));
+  for(const adapter of entries.values()){
+    attachModelCatalog(adapter,{root,configured:Object.hasOwn(cliModelCatalog,adapter.id),discover});
+  }
   for(const c of extra){
     if(!c||!connectionId(c.id)||entries.has(c.id)||!['cli','sdk','api'].includes(c.kind)||
       !['label','destination','billing','version'].every(k=>boundedText(c[k],200)))throw Error('接続ID・送信先・利用条件・設定版を確認してください。');
@@ -62,20 +67,20 @@ export function buildConnections(extra=[],cliModelCatalog={}){
   return entries;
 }
 
-export async function hostConnections(){
+export async function hostConnections(root){
   const file=process.env.LORD_ORCHESTRATION_REGISTRATION;
-  if(!file)return buildConnections();
+  if(!file)return buildConnections([],{}, {root});
   if(!isAbsolute(file))throw Error('接続登録のファイルには絶対パスを指定してください。');
   const {connections=[],cliModelCatalog}=await import(pathToFileURL(file).href);
   if(!Array.isArray(connections))throw Error('接続登録ファイルに connections がありません。');
-  return buildConnections(connections,cliModelCatalog);
+  return buildConnections(connections,cliModelCatalog,{root});
 }
 
 // Invalid owner configuration closes the new routes without taking the existing desk offline.
-export async function loadOrchestrationFactory(){
+export async function loadOrchestrationFactory(root){
   const {projectOrchestration,OrchestrationError}=await import('./project-orchestration.mjs');
   try{
-    const entries=await hostConnections();return c=>projectOrchestration(c,entries);
+    const entries=await hostConnections(root);return c=>projectOrchestration(c,entries);
   }catch{
     console.error('LORD: プロジェクトの接続登録を読み込めません。管理者が設定を確認してください。');
     const unavailable=()=>{throw new OrchestrationError('ホストの接続登録を読み込めません。管理者が設定を確認してください。');};

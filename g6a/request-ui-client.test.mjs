@@ -43,6 +43,17 @@ test('new project registration offers normal execution and stops duplicate regis
   assert.match(form,/onClick=\{\(\)=>permit\(c\)\}/);
 });
 
+test('model catalog refresh is explicit, bounded, and preserves missing draft selections',()=>{
+  const source=fs.readFileSync(new URL('./request-ui/project-orchestration.jsx',import.meta.url),'utf8');
+  assert.match(source,/request\('orchestration\/models\/refresh',\{body:id\?\{id\}:\{\}\}\)/);
+  assert.match(source,/candidates\.slice\(0,80\)/);
+  assert.match(source,/model!==connection\?\.defaultModel&&options\.includes\(model\)/);
+  assert.match(source,/モデルを選び直す/);
+  assert.match(source,/cache:'以前に取得した一覧'/);
+  assert.match(source,/updated:catalog\.updated/);
+  assert.match(source,/<ModelCatalog connections=\{data\.connections\}/);
+});
+
 test('request lists only describe organization when an eligible row is present',()=>{
   const source=fs.readFileSync(new URL('./request-ui/app.jsx',import.meta.url),'utf8');
   const list=source.slice(source.indexOf('function List('),source.indexOf('function recordsFor('));

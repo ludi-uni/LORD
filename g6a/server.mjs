@@ -80,7 +80,8 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   }
   const localOrigin=`http://${(b2||port===4794)?'localhost':'127.0.0.1'}:${port}`;
   const origin=access?.origin??localOrigin;
-  const orchestrationFactory=b2?await (await import('./orchestration-connections.mjs')).loadOrchestrationFactory():null;
+  const orchestrationFactory=b2?await (await import('./orchestration-connections.mjs')).loadOrchestrationFactory(
+    process.env.LOCALAPPDATA?path.join(process.env.LOCALAPPDATA,'LORD'):undefined):null;
   // Only the validated Access owner may manage the production host. Keep
   // preferences and the startup shortcut separate from the loopback instance.
   const desktopFactory=b2&&access&&process.platform==='win32'&&process.env.LOCALAPPDATA

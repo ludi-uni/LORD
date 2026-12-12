@@ -91,7 +91,7 @@ const core=normalOperation(dbCore,{registration,setup:connectionSetup({root})});
 const {loadOrchestrationFactory}=await import('./orchestration-connections.mjs');
 const {migrateOrchestration}=await import('./project-orchestration.mjs');
 migrateOrchestration(dbCore);
-core.projectOrchestration=(await loadOrchestrationFactory())(dbCore);
+core.projectOrchestration=(await loadOrchestrationFactory(root))(dbCore);
 
 // Existing data folders retain their original schema. Only initialize an empty installation.
 if(freshDatabase||dbCore.q("SELECT 1 FROM sqlite_schema WHERE name='project_workspace_schema' AND type='table'")){

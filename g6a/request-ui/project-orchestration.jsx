@@ -182,7 +182,76 @@ const canApplyExecutionPreset=(connections,classification,allowed,roles=presetRo
 });
 const matchesExecutionPreset=(project,roles,models)=>Object.keys(roles).every(role=>project.roles?.[role]===roles[role]&&project.roleModels?.[role]===models[role]);
 const modelsFor=connection=>array(connection?.models).filter(model=>typeof model==='string'&&model.trim());
-const defaultModel=connection=>modelsFor(connection).includes(connection?.defaultModel)?connection.defaultModel:null;
+const defaultModel=connection=>connection?.defaultModel??null;
+const modelLabel=(connection,model)=>{const label=connection?.modelCatalog?.labels?.[model];return label&&label!==model?`${label} (${model})`:model;};
+const catalogShape=value=>({goalLimits:value?.goalLimits,parallel:value?.parallel,prepared:value?.prepared,normalPermissionsReady:value?.normalPermissionsReady===true,connections:array(value?.connections),projects:array(value?.projects)});
+
+function ModelInventory({connection:c}){
+  const [query,setQuery]=useState(''),[view,setView]=useState('active'),[offset,setOffset]=useState(0);
+  const catalog=c.modelCatalog;
+  const lists={active:modelsFor(c),added:catalog.added,removed:catalog.removed,updated:catalog.updated};
+  if(catalog.source==='configured')lists.observed=catalog.observed;
+  const labels={active:'選択候補',observed:'CLI の取得結果',added:'追加',removed:'一覧から外れた候補',updated:'表示名変更'};
+  const size=30,needle=query.trim().toLowerCase();
+  const display=id=>view==='updated'?`${catalog.previousLabels[id]} → ${modelLabel(c,id)}`:modelLabel(c,id);
+  const matches=(lists[view]??lists.active).filter(id=>display(id).toLowerCase().includes(needle));
+  const start=Math.min(offset,Math.max(0,Math.floor((matches.length-1)/size)*size));
+  return <details className="model-inventory"><summary>候補 {lists.active.length}件
+    {catalog.fetchedAt&&<> · 追加 {lists.added.length} ／ 削除 {lists.removed.length} ／ 変更 {lists.updated.length}</>}</summary>
+    {catalog.source==='configured'&&<p>管理者の候補リストを使用中です。CLI から取得しても選択候補は変わりません。</p>}
+    <div className="model-picker">
+      <label>表示する一覧<select value={view} onChange={event=>{setView(event.target.value);setOffset(0);}}>
+        {Object.keys(lists).map(key=><option key={key} value={key}>{labels[key]}（{lists[key].length}）</option>)}
+      </select></label>
+      <label>モデルを検索<input type="search" value={query} onChange={event=>{setQuery(event.target.value);setOffset(0);}} placeholder="名前・モデル ID"/></label>
+    </div>
+    {matches.length?<ul>{matches.slice(start,start+size).map(id=><li key={id}>{display(id)}</li>)}</ul>:<p>該当するモデルはありません。</p>}
+    {matches.length>size&&<div className="review-actions">
+      <button type="button" disabled={!start} onClick={()=>setOffset(start-size)}>前へ</button>
+      <span role="status">{start+1}–{Math.min(matches.length,start+size)} / {matches.length} 件</span>
+      <button type="button" disabled={start+size>=matches.length} onClick={()=>setOffset(start+size)}>次へ</button>
+    </div>}
+  </details>;
+}
+
+function ModelCatalog({connections,onCatalog,busy}){
+  const [pending,setPending]=useState(''),[message,setMessage]=useState('');
+  const providers=connections.filter(c=>c.kind==='cli'&&c.modelCatalog);
+  if(!providers.length)return null;
+  async function refreshModels(id){
+    if(pending||busy)return;
+    setPending(id??'all');setMessage('');
+    try{
+      const value=await request('orchestration/models/refresh',{body:id?{id}:{}});
+      if(!Array.isArray(value?.connections))throw Error('モデル一覧を確認できませんでした。');
+      onCatalog(value);
+      const results=value.connections.filter(c=>c.modelCatalog&&(!id||id===c.id));
+      const failed=results.filter(c=>c.modelCatalog.error).map(c=>c.label);
+      setMessage(`取得成功 ${results.length-failed.length} / ${results.length} 件`+(failed.length?'。取得できなかった接続先：'+failed.join('、'):'。'));
+    }catch(error){setMessage(error?.status?error.message:'通信できませんでした。モデル一覧を再取得してください。');}
+    finally{setPending('');}
+  }
+  const sources={bundled:'同梱一覧',configured:'管理者設定',cli:'CLI から取得',cache:'以前に取得した一覧'};
+  const errors={unavailable:'CLI または専用プロファイルの準備が必要です',unsupported:'この版は一覧取得に対応していません',failed:'取得できません。接続状態を確認してください',timeout:'取得が時間切れになりました',invalid:'一覧の形式を確認できません',busy:'使用中です。終了後に再試行してください'};
+  const changes=providers.reduce((n,c)=>n+c.modelCatalog.added.length+c.modelCatalog.removed.length+c.modelCatalog.updated.length,0);
+  return <details className="model-catalog"><summary>CLI モデル一覧・更新{changes>0&&`（前回との差分 ${changes}件）`}</summary>
+    <p className="muted">更新時だけ専用の CLI に問い合わせます。初回は同梱または管理者設定の候補と比較します。担当モデルや送信許可は変わりません。</p>
+    <button type="button" disabled={!!pending||busy} onClick={()=>refreshModels()}>{pending==='all'?'更新中…':'すべての CLI を更新'}</button>
+    {message&&<p role="status">{message}</p>}
+    <div className="model-catalog-rows">{providers.map(c=>{
+      const info=c.modelCatalog;
+      return <article key={c.id}>
+        <div><strong>{c.label}</strong> · {sources[info.source]}
+          <small>{info.fetchedAt?'取得：'+new Date(info.fetchedAt).toLocaleString('ja-JP'):'未取得'}</small>
+          {info.error&&<small className="catalog-warning">{new Date(info.checkedAt).toLocaleTimeString('ja-JP')} · {errors[info.error]}</small>}
+          {info.cached===false&&<small>候補を保存できません。再起動後に再取得してください。</small>}
+        </div>
+        <button type="button" disabled={!!pending||busy} onClick={()=>refreshModels(c.id)}>{pending===c.id?'更新中…':c.label+' を更新'}</button>
+        <ModelInventory connection={c}/>
+      </article>;
+    })}</div>
+  </details>;
+}
 
 function ConnectionPolicy({connection,onSaved,busy}){
   const group=useRef(null);
@@ -261,6 +330,7 @@ export function ProjectControls({refresh,reload,legacyBusy}){
         <small>{array(c.classifications).map(key=>classifications[key]).join('、')||'送信許可なし'}</small>
       </li>)}</ul>}
       <p className="muted">ここで確認するのは接続先の設定です。ログインや利用枠の確認、AIへの送信は行いません。</p>
+      {catalog&&<ModelCatalog connections={connections} busy={checking} onCatalog={value=>{setCatalog({...value,at:Date.now()});reload();}}/>}
       <div className="review-actions"><button type="button" disabled={checking} onClick={reload}>接続先を再確認</button>
         {catalog?.prepared&&<a className="button primary" href="#projects">{catalog.projects?.length?'プロジェクトを開く':'プロジェクトを登録する'}</a>}
       </div>
@@ -275,18 +345,20 @@ export function ProjectControls({refresh,reload,legacyBusy}){
 function ModelPicker({label,connection,value,onChange}){
   const [filter,setFilter]=useState('');
   const options=modelsFor(connection),needle=filter.trim().toLowerCase();
-  const matches=options.filter(model=>model.toLowerCase().includes(needle));
-  const shown=options.filter(model=>model!==connection?.defaultModel&&(matches.includes(model)||model===value));
+  const matches=options.filter(model=>modelLabel(connection,model).toLowerCase().includes(needle));
+  const candidates=(needle?matches:options).filter(model=>model!==connection?.defaultModel);
+  const shown=[...new Set([...candidates.slice(0,80),value])].filter(model=>model!==connection?.defaultModel&&options.includes(model));
+  const missingDefault=!!connection?.defaultModel&&!options.includes(connection.defaultModel);
   const missing=value!=null&&!options.includes(value);
   if(!options.length&&!missing)return <p>{label}：接続先の既定</p>;
   return <div className="model-picker">
     <label>{label}を絞り込む<input type="search" value={filter} onChange={e=>setFilter(e.target.value)} placeholder="モデル名で検索"/></label>
     <label>{label}<select value={value===connection?.defaultModel?'':value??''} onChange={e=>onChange(e.target.value||null)}>
-      <option value="">{connection?.defaultModel?'既定（'+connection.defaultModel+'）':'接続先の既定'}</option>
-      {missing&&<option value={value} disabled>{value}（現在は選択不可）</option>}
-      {shown.map(model=><option key={model} value={model}>{model}</option>)}
+      <option value="" disabled={missingDefault}>{connection?.defaultModel?'既定（'+connection.defaultModel+'）':'接続先の既定'}{missingDefault?' · 現在は選択不可':''}</option>
+      {missing&&value!==connection?.defaultModel&&<option value={value} disabled>{modelLabel(connection,value)}（現在は選択不可）</option>}
+      {shown.map(model=><option key={model} value={model}>{modelLabel(connection,model)}</option>)}
     </select></label>
-    {needle&&!matches.length&&<small role="status">一致するモデルはありません。選択は保持されています。</small>}
+    <small role="status">{needle?`${matches.length} 件一致`: `${options.length} 件`}。{candidates.length>80?'先頭 80 件を表示しています。絞り込んでください。 ':''}選択は保持されています。</small>
   </div>;
 }
 
@@ -338,14 +410,14 @@ function ProjectForm({connections,normalPermissionsReady,onCreated,onPolicyChang
   const permitted=availableFor(connections,classification);
   const activeRoles=twoStage?roles:roles.filter(([role])=>role!=='instructor');
   const selected=Object.fromEntries(activeRoles.map(([role])=>[role,custom&&overrides[role]||provider]));
-  const roleModels=Object.fromEntries(activeRoles.map(([role])=>{const connection=connections.find(c=>c.id===selected[role]),options=modelsFor(connection),chosen=custom&&Object.hasOwn(modelOverrides,role)?modelOverrides[role]:(selected[role]===provider?commonModel:null);return [role,options.includes(chosen)?chosen:defaultModel(connection)];}));
+  const roleModels=Object.fromEntries(activeRoles.map(([role])=>{const connection=connections.find(c=>c.id===selected[role]),chosen=custom&&Object.hasOwn(modelOverrides,role)?modelOverrides[role]:(selected[role]===provider?commonModel:undefined);return [role,chosen===undefined||chosen===null?defaultModel(connection):chosen];}));
   const allowed=[...new Set(Object.values(selected))];
   const presetEligible=canApplyExecutionPreset(connections,classification,permitted.map(c=>c.id));
   const opusPresetEligible=canApplyExecutionPreset(connections,classification,permitted.map(c=>c.id),opusPresetRoles);
   const recommended=opusPresetEligible?{roles:opusPresetRoles,models:opusPresetModels,label:'Opusで計画、Codexで指示・レビュー、Devinで実装'}:presetEligible?{roles:presetRoles,models:presetModels,label:'Codexで計画・指示・レビュー、Devinで実装'}:null;
   const matchesPreset=(preset)=>!!preset&&Object.keys(preset.roles).every(role=>selected[role]===preset.roles[role]&&roleModels[role]===preset.models[role]);
   const normalRouteReady=twoStage&&custom&&(matchesPreset({roles:opusPresetRoles,models:opusPresetModels})||matchesPreset({roles:presetRoles,models:presetModels}));
-  const missing=[!name.trim()&&'プロジェクト名を入力',folderMode&&!folder&&'対象フォルダを確定',!classification&&'公開区分を選択',classification&&!provider&&'使用する接続先を選択',provider&&allowed.some(id=>!permitted.some(c=>c.id===id))&&'各担当の接続先の送信許可を確認',enableNormal&&!normalPermissionsReady&&'通常実行の準備状況を確認',enableNormal&&!normalRouteReady&&'通常実行向けの担当・モデルを選択'].filter(Boolean);
+  const missing=[!name.trim()&&'プロジェクト名を入力',folderMode&&!folder&&'対象フォルダを確定',!classification&&'公開区分を選択',classification&&!provider&&'使用する接続先を選択',provider&&allowed.some(id=>!permitted.some(c=>c.id===id))&&'各担当の接続先の送信許可を確認',provider&&activeRoles.some(([role])=>roleModels[role]&&!modelsFor(connections.find(c=>c.id===selected[role])).includes(roleModels[role]))&&'更新後に選択できなくなったモデルを選び直す',enableNormal&&!normalPermissionsReady&&'通常実行の準備状況を確認',enableNormal&&!normalRouteReady&&'通常実行向けの担当・モデルを選択'].filter(Boolean);
   const valid=!missing.length;
   const choices=connections.filter(c=>showAll||c.available||allowed.includes(c.id));
   function applyPreset(value){
@@ -845,7 +917,9 @@ function ProjectSettings({project,connections,normalPermissionsReady,busy,onSave
       <p>{classifications[project.classification]??project.classification} ／ プロジェクトの許可先：{project.allowed.map(id=>provider(id)?.label??id).join('、')||'未設定'}</p>
       <dl className="consent">{roles.filter(([role])=>Object.hasOwn(project.roles,role)).map(([role,label])=>{
         const id=project.roles[role],c=provider(id);
-        return <div key={role}><dt>{label}</dt><dd>{c?.label??id} ／ {project.roleModels?.[role]??'接続先の既定'}
+        const model=project.roleModels?.[role]??c?.defaultModel;
+        return <div key={role}><dt>{label}</dt><dd>{c?.label??id} ／ {model?modelLabel(c,model):'接続先の既定'}
+          {model&&c?.modelCatalog&&!c.models.includes(model)&&<strong>保存したモデルが候補にありません。「担当・モデル設定を変更」で選び直してください。</strong>}
           {!c||!array(c.classifications).includes(project.classification)?<strong>この公開区分への送信許可がありません</strong>:!c.available&&<strong>接続準備が必要です</strong>}
         </dd></div>;
       })}</dl>
@@ -1006,7 +1080,7 @@ export function ProjectOrchestration({targetProjectId,targetRunId,session,refres
     try{
       const value=await request('orchestration',{signal});
       if(!current())return;
-      setError(null);setData({goalLimits:value?.goalLimits,parallel:value?.parallel,prepared:value?.prepared,normalPermissionsReady:value?.normalPermissionsReady===true,connections:array(value?.connections),projects:array(value?.projects)});
+      setError(null);setData(catalogShape(value));
     }catch(cause){
       if(!current())return;
       if([401,403].includes(cause.status))setData(null);
@@ -1025,9 +1099,10 @@ export function ProjectOrchestration({targetProjectId,targetRunId,session,refres
     reload();
   }
   const updateProject=updated=>{setData(prev=>({...prev,projects:prev.projects.map(p=>p.id===updated.id?updated:p)}));reload();};
+  const updateCatalog=value=>{setError(null);setData(catalogShape(value));};
   const settings=selected&&<ProjectSettings key={selected.id} project={selected} connections={data.connections} normalPermissionsReady={data.normalPermissionsReady} busy={busy||catalogPending||!!error} onSaved={updateProject} {...{modelsRef,permissionRef}}/>;
   const legacyProjectRuns=<ProjectRuns goalLimits={data.goalLimits} targetRunId={targetRunId} onRefreshProject={reload} system={projectSystem} session={session} startBlock={projectStartBlock(projectSystem,{qualificationEligible:!!selected?.normalPermissionId&&selected?.normalWorkspaceReady===true})} refreshStatus={refreshStatus} key={selected?.id??'legacy'} project={selected} onModelsSaved={updateProject} {...{modelsRef,permissionRef}} connections={data.connections} normalPermissionsReady={data.normalPermissionsReady} refresh={refresh} explicitRefresh={explicit} busy={busy||catalogPending||!!error}/>;
-  return <div className="project-desk">{targetRunId&&<a className="return-list" href="#list">‹ 依頼一覧に戻る</a>}<h1>{targetRunId?selected.name:'プロジェクト'}</h1>{error&&<p className="notice" role="status">{error} <button onClick={reload}>再取得</button></p>}
+  return <div className="project-desk">{targetRunId&&<a className="return-list" href="#list">‹ 依頼一覧に戻る</a>}<h1>{targetRunId?selected.name:'プロジェクト'}</h1>{error&&<p className="notice" role="status">{error} <button onClick={reload}>再取得</button></p>}<ModelCatalog connections={data.connections} busy={busy||catalogPending} onCatalog={updateCatalog}/>
     {selected?<>{!targetRunId&&<button onClick={()=>setProjectId(null)}>‹ プロジェクト一覧へ</button>}{targetRunId?<>{settings}{legacyProjectRuns}</>:<ProjectWorkspace key={selected.id} project={selected} settings={settings} legacy={legacyProjectRuns} onRefresh={reload}/>}</>:
       creating?<>{data.projects.length>0&&<button onClick={()=>setProjectId(null)}>‹ プロジェクト一覧へ</button>}
         <ProjectForm key="registration" connections={data.connections} busy={busy} onPolicyChange={updatePolicy} normalPermissionsReady={data.normalPermissionsReady} onReconcile={()=>{selectProject(null);reload();}} onCreated={project=>{

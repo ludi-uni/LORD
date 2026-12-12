@@ -46,6 +46,7 @@ export function registerOrchestrationApi(app,service){
     });
   }
   route('get','',()=>service.catalog());
+  route('post','/models/refresh',(_,body)=>service.refreshModels(body));
   route('get','/parallel',()=>service.parallelStatus());
   route('post','/parallel',(_,body)=>{
     if(!exact(body,['limit'])||!Number.isInteger(body.limit)||body.limit<1||body.limit>maxParallelProjects)
@@ -464,10 +465,21 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
       c.u('update orch_projects set data=? where id=?',JSON.stringify(p),id);return p;
     });
   }
+  async function refreshModels(body){
+    requireValue(exact(body,[])||exact(body,['id'])&&typeof body.id==='string','更新する接続先を確認してください。',400);
+    const requested=[...connections.values()].filter(a=>a.kind==='cli'&&typeof a.refreshModels==='function'&&
+      (body.id===undefined||a.id===body.id));
+    requireValue(requested.length>0,'モデル一覧を取得できる CLI を指定してください。',400);
+    requireValue(!c.q('select 1 from slot')&&!c.q("select 1 from jobs where state in ('running','approved')"),
+      '作業中のため、終了後にモデル一覧を更新してください。',409);
+    await Promise.all(requested.map(a=>a.refreshModels()));
+    return catalog();
+  }
   async function catalog(){
     const ready=prepared();
     return {prepared:ready,normalPermissionsReady:ready&&normalProjectPolicyReady(c),goalLimits:{maxRounds:GOAL_MAX_ITERATIONS,maxCalls:GOAL_DEFAULT_MODEL_CALLS,callOptions:GOAL_CALL_OPTIONS},parallel:ready?parallelStatus():{limit:1,used:0,active:0,held:0,available:1},connections:await Promise.all([...connections.values()].map(async a=>({
-      ...meta(a),id:a.id,models:a.models??[],defaultModel:a.defaultModel??null,available:await available(a),classifications:ready?classes(a.id):[]
+      ...meta(a),id:a.id,available:await available(a),models:a.models??[],defaultModel:a.defaultModel??null,classifications:ready?classes(a.id):[],
+      ...(a.modelCatalog?{modelCatalog:a.modelCatalog}:{})
     }))),projects:ready?all('select data from orch_projects order by rowid desc').map(r=>{const p=JSON.parse(r.data);return p.normalPermissionId?{...p,normalWorkspaceReady:workspaceReady(p,true),normalWorkspacePath:p.normalWorkspaceIdentity?.path}:p;}):[]};
   }
   function registerConnection(b){
@@ -1383,5 +1395,5 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
       c.u("update jobs set state='held' where id=?",id);c.u('update orch_runs set reason=? where id=?',existingReason===revokedReason?revokedReason:sent?'LORDの終了で中断しました。外部結果と実行枠を保守担当者が確認してください。':'次の工程の送信前にLORDが終了しました。',id);
     }});
   }
-  return {catalog,listFolders:path=>folders.list(path),cleanupOptions,registerConnection,registerProject,setFolder,setAccessDefaults,setRouting,setModels,setNormalPermission,parallelStatus,setParallelLimit,prepare,list,listPage,view,approve,revoke,restoreFile,recoverInterrupted};
+  return {catalog,refreshModels,listFolders:path=>folders.list(path),cleanupOptions,registerConnection,registerProject,setFolder,setAccessDefaults,setRouting,setModels,setNormalPermission,parallelStatus,setParallelLimit,prepare,list,listPage,view,approve,revoke,restoreFile,recoverInterrupted};
 }

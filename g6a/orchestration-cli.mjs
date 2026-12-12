@@ -84,6 +84,18 @@ async function configuration(id,env){
 export async function cliAvailable(id,{env=process.env}={}){
   try{return entries.has(id)&&!!await configuration(id,env);}catch{return false;}
 }
+
+// Metadata reads use the same executable, dedicated home and per-profile
+// serialization as inference. Never queue a catalog check behind a running turn.
+export async function withCatalogProfile(id,read){
+  const config=await configuration(id,process.env).catch(()=>null);
+  if(!config)throw Error('unavailable');
+  const key=runtimeKey(config.home);
+  if(runtimeQueues.has(key))throw Error('busy');
+  const release=await acquireRuntime(key);
+  try{return await read({...config,env:childEnvironment(id,config.home)});}
+  finally{release();}
+}
 const denyDevin=['read','edit','grep','glob','exec','Read(/**)','Write(/**)','Fetch(https://*/*)','Fetch(http://*/*)','mcp__*'];
 const denyAgy=['read_file','write_file','read_url','execute_url','command','mcp'].map(action=>action+'(*)');
 export async function cliRequest(id,prompt,cwd,home,model=null,qualificationCall=null,callSessionId=null,diagnostic=false){
