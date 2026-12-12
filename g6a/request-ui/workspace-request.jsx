@@ -1,6 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {fundingLabels} from '../../g4b/codex-funding.mjs';
 import {api} from './client.mjs';
+import {planStep} from './workspace-steps.mjs';
 
 const stages={'workspace-interrupted':'LORD の終了により中断（再送なし）','workspace-local-stop':'この PC 上の処理の停止を確認','workspace-writer':'実装','workspace-planner':'計画の具体化','workspace-test':'テスト','workspace-review':'実装後の独立レビュー','workspace-repair':'指摘に基づく修正','workspace-verification':'独立検収','workspace-verification-result':'独立検収に合格','workspace-held':'保留','workspace-local-slot-release':'ローカル終了を確認。元試行は再送しません。'};
 // Four user-facing situations: needs you / working / stopped-unknown / delivered.
@@ -68,7 +69,14 @@ function PlanSource({dialogId,revision,resumeFrom,specificationOrigin}){
   return null;
 }
 const validDeadline=due=>Number.isSafeInteger(due)&&due>0&&Number.isFinite(new Date(due).getTime());
-export function WorkspaceRequest({id,dialogId,selectedPlanDialog,tab,revision,busy,act,navigate,reload,refresh,preview,existingOnly,connection,workTargets,workTargetReady,workTargetIssue,workTargetKind,deliverySource,consult,canCreate}){
+function NextStep({step,go}){
+  if(!step)return <p role="status">次の操作を確認できません。記録を再取得してください。</p>;
+  return <div className="workspace-next">
+    <span>{step.message}</span>
+    <button className="primary" type="button" onClick={()=>go(step.tab)}>{step.label}</button>
+  </div>;
+}
+export function WorkspaceRequest({id,dialogId,selectedPlanDialog,tab,revision,editingSpecification,busy,act,navigate,reload,refresh,preview,existingOnly,connection,workTargets,workTargetReady,workTargetIssue,workTargetKind,deliverySource,consult,canCreate}){
   const [mode,M]=useState('new'),[generation,G]=useState(0),[view,V]=useState(null),[confirm,C]=useState(null),[clock,N]=useState(()=>Date.now()),[confirmResetReason,R]=useState('');
   const route=`workspace-requests/${id}`,plan=view?.plan,state=plan?.state,last=useRef(null);
   const confirmHeading=useRef(null),approvalOpener=useRef(null),returnToApproval=useRef(false),deadlineLabel=useRef(null);
@@ -87,7 +95,8 @@ export function WorkspaceRequest({id,dialogId,selectedPlanDialog,tab,revision,bu
         if(ctrl.signal.aborted)return;
         const transient=error instanceof TypeError||error.status>=500;
         shouldPoll=transient;
-        V(previous=>transient&&tab===3&&previous?.plan?{...previous,stale:true}:{failed:true,status:error.status,auth:error.auth});
+        // A previous read can still be inspected. Never show approval controls on stale data.
+        V(previous=>transient&&(tab===3||tab===4)&&previous?.plan?{...previous,stale:true}:{failed:true,status:error.status,auth:error.auth});
       }finally{pending=false;}
     }
     void load();
@@ -115,6 +124,9 @@ export function WorkspaceRequest({id,dialogId,selectedPlanDialog,tab,revision,bu
   const requestedMode=fromDelivery?'delivered':existingOnly||workTargets?.new===false?'existing':mode;
   const missingPlanDetails=fromDelivery?!deliverySource:workTargets?.automaticNew===true&&requestedMode==='new'&&!workTargetReady;
   const now=Math.max(clock,Date.now()),dueValid=validDeadline(plan?.due),expired=!!plan&&(!dueValid||now>=plan.due);
+  const step=planStep(plan,revision,expired);
+  const go=t=>navigate(id,t);
+  const recordedStages=plan?.stages?.filter(key=>Object.hasOwn(stages,key))??[];
   const retainedChangePlan=!!plan&&(Object.hasOwn(plan,'retainedExampleChanges')||Object.hasOwn(plan,'retainedChangesDigest'));
   const validRetainedChangePlan=!retainedChangePlan||(digest(plan.digest)&&Array.isArray(plan.retainedExampleChanges)&&plan.retainedExampleChanges.length>0&&plan.retainedExampleChanges.every(validRetainedChange)&&digest(plan.retainedChangesDigest));
   const confirmationMatches=confirm&&confirm.digest===plan?.digest&&confirm.dialogId===plan?.dialogId&&confirm.revision===plan?.revision&&(!retainedChangePlan||confirm.retainedChangesDigest===plan?.retainedChangesDigest);
@@ -129,11 +141,11 @@ export function WorkspaceRequest({id,dialogId,selectedPlanDialog,tab,revision,bu
   },[confirm,plan,state]);
   const confirmOpen=!!confirm;
   useEffect(()=>{if(confirmOpen)confirmHeading.current?.focus();else if(returnToApproval.current){returnToApproval.current=false;(approvalOpener.current?.disabled?deadlineLabel.current:approvalOpener.current)?.focus();}},[confirmOpen]);
-  return <><h2>{heading}</h2>{view?.stale&&<p className="notice" role="status">進捗を更新できませんでした。前回取得した記録を表示しています。 <button onClick={()=>G(n=>n+1)}>進捗を再取得</button></p>}
+  return <><h2>{heading}</h2>{view?.stale&&<p className="notice" role="status">{heading}を更新できませんでした。前回取得した記録を表示しています。 <button onClick={()=>G(n=>n+1)}>{heading}を再取得</button></p>}
     {!view?<p role="status">読み込み中…</p>:view.failed&&[401,403].includes(view.status)?<div role="status" className="notice"><p>{view.status===401?'LORDへの接続を確認できません。接続画面を開き、必要に応じて起動時のコードで接続してください。':view.auth==='access-required'?'Cloudflare Access の認証を確認できません。公開URLを開き直してログインしてください。':'この記録を閲覧する権限を確認できません。公開URLで所有者のログイン状態を確認してください。'}</p><a href="/request-ui/" target="_blank" rel="noopener noreferrer">{view.status===401?'別のタブでLORDに接続':'別のタブでログインを確認'}</a> <button onClick={()=>G(n=>n+1)}>接続後に記録を再取得</button></div>:view.failed?<p>記録を取得できません。自動で作業を再送しません。 <button onClick={()=>G(n=>n+1)}>再取得</button></p>:
-    tab===1?(plan?<><PlanSource dialogId={plan.dialogId} revision={plan.revision} resumeFrom={plan.resumeFrom} specificationOrigin={plan.specificationOrigin}/><p>作業領域の計画があります。<button onClick={()=>navigate(id,2)}>計画を確認</button></p></>:<><p>{preview?'独立Previewの合成仕様を使用します。外部のAIや実リポジトリは使いません。':'承認された作業範囲を専用コピーで扱います。元のリポジトリには反映しません。'}</p>{useSelectedPlanDialog&&revision&&<p className="notice">この計画の元：会話 {dialogId.slice(-8)} ・ 仕様第{revision}版</p>}{targetMissing?<div className="notice" role="status"><p><strong>作業対象の登録が必要です</strong></p><p>仕様案は保存済みです。新規プロジェクトでも、テストと独立検収の方法を登録してから計画を作ります。この画面ではまだ登録できません。</p><p>実装はまだ始まっていません。<a href={`#request=${id}&tab=0`}>会話に戻って相談を続ける</a>こともできます。</p></div>:<>{fromDelivery?<p>作業対象：{deliverySource?`納品物の専用コピー（依頼 ${deliverySource.request.slice(-10)}・仕様第${deliverySource.revision}版）`:'元の納品物（会話タブで納品時の仕様を添付してください）'}</p>:existingOnly?<p>作業対象：承認済みの合成リポジトリの専用コピー</p>:<label>作業対象<select value={requestedMode} onChange={e=>M(e.target.value)}>{workTargets?.new!==false&&<option value="new">新規プロジェクト</option>}{workTargets?.existing!==false&&<option value="existing">既存リポジトリの専用コピー</option>}</select></label>}<button className="primary" disabled={!revision||busy||missingPlanDetails} onClick={()=>act(async()=>{V(await api(route+'/plan',{body:{mode:requestedMode,revision,...(useSelectedPlanDialog?{dialogId}:{}),...(fromDelivery?{deliverySource:{request:deliverySource.request,digest:deliverySource.digest}}:{})}}));navigate(id,2);},'計画を作れませんでした。仕様の版と作業対象の登録を確認してください。この操作で実装は開始されません。')}>作業領域の計画を作る</button>{missingPlanDetails?<p>{workTargetIssue??'計画に必要な作業範囲・検収例がまだ揃っていません。'} <a href={`#request=${id}&tab=0`}>同じ会話で相談</a>できます。「計画に進むために足りない点を確認して」と伝えるだけで大丈夫です。</p>:!revision&&<p className="muted">計画にできる仕様がまだありません。相談で目的・成果物・完了条件を具体化してください。</p>}</>}</>):
-    tab===2?(!plan?<p>計画はまだありません。<button onClick={()=>navigate(id,1)}>仕様へ</button></p>:<>
-      <p role="status"><strong>{status[state]}</strong></p><PlanSource dialogId={plan.dialogId} revision={plan.revision} resumeFrom={plan.resumeFrom} specificationOrigin={plan.specificationOrigin}/>
+    tab===1?(plan?<><PlanSource dialogId={plan.dialogId} revision={plan.revision} resumeFrom={plan.resumeFrom} specificationOrigin={plan.specificationOrigin}/><NextStep step={step} go={go}/></>:<><p>{preview?'独立Previewの合成仕様を使用します。外部のAIや実リポジトリは使いません。':'承認された作業範囲を専用コピーで扱います。元のリポジトリには反映しません。'}</p>{useSelectedPlanDialog&&revision&&<p className="notice">この計画の元：会話 {dialogId.slice(-8)} ・ 仕様第{revision}版</p>}{targetMissing?<div className="notice" role="status"><p><strong>作業対象の登録が必要です</strong></p><p>仕様案は保存済みです。新規プロジェクトでも、テストと独立検収の方法を登録してから計画を作ります。この画面ではまだ登録できません。</p><p>実装はまだ始まっていません。<a href={`#request=${id}&tab=0`}>会話に戻って相談を続ける</a>こともできます。</p></div>:<>{fromDelivery?<p>作業対象：{deliverySource?`納品物の専用コピー（依頼 ${deliverySource.request.slice(-10)}・仕様第${deliverySource.revision}版）`:'元の納品物（会話タブで納品時の仕様を添付してください）'}</p>:existingOnly?<p>作業対象：承認済みの合成リポジトリの専用コピー</p>:<label>作業対象<select value={requestedMode} onChange={e=>M(e.target.value)}>{workTargets?.new!==false&&<option value="new">新規プロジェクト</option>}{workTargets?.existing!==false&&<option value="existing">既存リポジトリの専用コピー</option>}</select></label>}{editingSpecification?<p role="status">仕様を編集中です。変更を保存するか、編集を閉じてから計画を作成してください。</p>:<p className="muted">計画を作成しても作業は始まりません。作成後、この依頼の仕様は編集できなくなります。</p>}<button className="primary" disabled={!revision||busy||missingPlanDetails} onClick={()=>act(async()=>{const from=location.hash;V(await api(route+'/plan',{body:{mode:requestedMode,revision,...(useSelectedPlanDialog?{dialogId}:{}),...(fromDelivery?{deliverySource:{request:deliverySource.request,digest:deliverySource.digest}}:{})}}));if(location.hash===from)navigate(id,2);},'計画の作成結果を確認できません。「計画と承認」で作成済みか確認してください。この操作で実装は開始されません。')}>作業領域の計画を作る</button>{missingPlanDetails?<p>{workTargetIssue??'計画に必要な作業範囲・検収例がまだ揃っていません。'} <a href={`#request=${id}&tab=0`}>同じ会話で相談</a>できます。「計画に進むために足りない点を確認して」と伝えるだけで大丈夫です。</p>:!revision&&<p className="muted">計画にできる仕様がまだありません。相談で目的・成果物・完了条件を具体化してください。</p>}</>}</>):
+    tab===2?(!plan?<NextStep step={step} go={go}/>:<>
+      <p role="status"><strong>{state==='draft'&&expired?(dueValid?'承認期限が切れています':'承認期限を確認できません'):status[state]}</strong></p><PlanSource dialogId={plan.dialogId} revision={plan.revision} resumeFrom={plan.resumeFrom} specificationOrigin={plan.specificationOrigin}/>
       {plan.resumeFrom&&<p>保留中の依頼 {plan.resumeFrom.request.slice(-10)} の仕様を引き継いだ新しい計画です。前回の試行や未確認の成果は引き継ぎません。</p>}
       <dl className="consent approval-summary">
         <div><dt>何を作るか</dt><dd><p>{plan.goal}</p>{plan.specification&&<><p>要求：{plan.specification.requirements||'未記載'}</p><p>成果物：{plan.specification.outputs||'未記載'}</p></>}</dd></div>
@@ -143,38 +155,52 @@ export function WorkspaceRequest({id,dialogId,selectedPlanDialog,tab,revision,bu
         <div><dt>どのAIに何を送るか</dt><dd>{preview?<p>外部には送信しません（独立Preview）。</p>:<p>送信先：{destination}。目的・許可したソース、差分、テスト結果を送信します。</p>}{plan.localInstructions&&<p>承認済みのローカルSkills・指示を使用します。</p>}<p className="muted">承認した送信先を無断で変えたり、別のAIへ切り替えたりはしません。自動公開・push・元リポジトリへの反映はしません。</p></dd></div>
         <div><dt>追加費用</dt><dd><p>{fundingLabels[plan.fundingMode]??'利用枠のみ'}・追加購入なし（最大{plan.maxStarts}回の起動まで）</p>{plan.continueAfterUnknown&&<p className="muted">結果不明時は、ローカル終了と領域確認後に別依頼のみ許可します（元試行は保留・再送なし）。</p>}</dd></div>
       </dl>
-      <p ref={deadlineLabel} tabIndex={-1} className="muted">承認の受付期限：{dueValid?new Date(plan.due).toLocaleString('ja-JP'):'期限を確認できません'}{dueValid&&expired?'（期限切れ）':''}</p>
+      {state==='draft'&&<p ref={deadlineLabel} tabIndex={-1} className="muted">承認の受付期限：{dueValid?new Date(plan.due).toLocaleString('ja-JP'):'期限を確認できません'}{dueValid&&expired?'（期限切れ）':''}</p>}
       {state==='draft'?<>
         {notConnected&&<p className="notice" role="status">実装用AIとの接続をこの画面では確認できていません。承認しても開始できない場合があります（その場合は何も送信されません）。<a href="#home">接続の状態を見る</a></p>}
         {expired&&(!consult||preview||canCreate!==true)&&<p className="notice">現在の計画は承認できません。<a href={`#request=${id}&tab=1`}>元の仕様を確認</a>し、新しい相談を作成できるときに計画を作り直してください。</p>}
-        {confirm?<div className="notice"><p ref={confirmHeading} tabIndex={-1}>{expired?(dueValid?'承認の受付期限を過ぎました。':'承認の受付期限を確認できません。'):<><strong>次の操作で作業が始まります。</strong>上の内容で実行を承認しますか？</>}</p><PlanSource dialogId={plan.dialogId} revision={plan.revision} resumeFrom={plan.resumeFrom} specificationOrigin={plan.specificationOrigin}/>{retainedChangePlan&&<><label className="check"><input type="checkbox" checked={!!confirmationMatches&&confirm.acknowledged} onChange={e=>C({...confirm,acknowledged:e.target.checked})} disabled={busy||!confirmationMatches||!validRetainedChangePlan}/>上に表示されたテスト例の変更・削除を、この版に適用することに同意します。</label></>}<button className="primary" disabled={busy||!confirmationMatches||expired||retainedChangePlan&&(!validRetainedChangePlan||!confirm.acknowledged)} onClick={()=>{if(!dueValid||Date.now()>=plan.due){N(Date.now());return;}act(async()=>{if(!confirmationMatches||retainedChangePlan&&(!validRetainedChangePlan||!confirm.acknowledged))return;try{await api(route+'/approve',{body:retainedChangePlan?{digest:confirm.digest,retainedChangesDigest:confirm.retainedChangesDigest}:{digest:confirm.digest}});navigate(id,3);}finally{C(null);G(n=>n+1);}},'承認が受け付けられたか確認できません。自動で再送しません。「進捗」で記録を確認してください。');}}>この内容で実行を承認</button> <button disabled={busy} onClick={()=>{returnToApproval.current=true;C(null);}}>承認せずに戻る</button></div>
+        {confirm?<div className="notice"><p ref={confirmHeading} tabIndex={-1}>{expired?(dueValid?'承認の受付期限を過ぎました。':'承認の受付期限を確認できません。'):<><strong>「{plan.goal}」の実行を承認しますか？</strong>承認すると、この計画の範囲で作業が始まります。</>}</p><PlanSource dialogId={plan.dialogId} revision={plan.revision} resumeFrom={plan.resumeFrom} specificationOrigin={plan.specificationOrigin}/>{retainedChangePlan&&<><label className="check"><input type="checkbox" checked={!!confirmationMatches&&confirm.acknowledged} onChange={e=>C({...confirm,acknowledged:e.target.checked})} disabled={busy||!confirmationMatches||!validRetainedChangePlan}/>上に表示されたテスト例の変更・削除を、この版に適用することに同意します。</label></>}<div className="review-actions"><button className="primary" disabled={busy||!confirmationMatches||expired||retainedChangePlan&&(!validRetainedChangePlan||!confirm.acknowledged)} onClick={()=>{if(!dueValid||Date.now()>=plan.due){N(Date.now());return;}act(async()=>{if(!confirmationMatches||retainedChangePlan&&(!validRetainedChangePlan||!confirm.acknowledged))return;const from=location.hash;try{await api(route+'/approve',{body:retainedChangePlan?{digest:confirm.digest,retainedChangesDigest:confirm.retainedChangesDigest}:{digest:confirm.digest}});if(location.hash===from)navigate(id,3);}finally{C(null);G(n=>n+1);}},'承認が受け付けられたか確認できません。自動で再送しません。「進捗」で記録を確認してください。');}}>この内容で実行を承認</button> <button disabled={busy} onClick={()=>{returnToApproval.current=true;C(null);}}>承認せずに戻る</button></div></div>
         :<><button ref={approvalOpener} className="primary" disabled={busy||expired||!validRetainedChangePlan} onClick={()=>{if(!dueValid||Date.now()>=plan.due){N(Date.now());return;}R('');C({digest:plan.digest,dialogId:plan.dialogId,revision:plan.revision,...(retainedChangePlan?{retainedChangesDigest:plan.retainedChangesDigest,acknowledged:false}:{})});}}>承認に進む</button> <span className="muted">この操作ではまだ開始しません。</span>{confirmResetReason&&<p className="notice" role="status">{confirmResetReason}</p>}</>}
         {!preview&&consult&&canCreate===true?<p>{expired?'受付期限が切れました。元の仕様を引き継ぎ、新しい相談で計画を作り直せます。':'この計画を変更する場合は、元の仕様を添付して別の相談を始められます。'} <button type="button" disabled={busy} onClick={()=>consult('この仕様をもとに、次の点を変更したいです：\n',id)}>仕様を引き継いで相談（まだ送信しません）</button></p>:<p><a href={`#request=${id}&tab=0`}>相談の内容を見る</a></p>}</>
-      :<><p>承認済みの計画（閲覧のみ）</p><button onClick={()=>navigate(id,3)}>進捗を見る</button></>}
-    </>):tab===3?(!plan||state==='draft'?<><p>まだ作業は始まっていません。{plan&&'「計画と承認」で内容を確認し、承認すると開始します。'}</p>{plan&&<button onClick={()=>navigate(id,2)}>計画と承認へ</button>}</>:<>
+      :<><p>承認済みの計画（閲覧のみ）</p><NextStep step={step} go={go}/></>}
+    </>):tab===3?(!plan||state==='draft'?<NextStep step={step} go={go}/>:<>
       <p role="status"><strong>{status[state]}</strong></p><PlanSource dialogId={plan.dialogId} revision={plan.revision} resumeFrom={plan.resumeFrom} specificationOrigin={plan.specificationOrigin}/>{state==='held'&&plan.interruption&&!view.stale?<Interruption value={plan.interruption} id={id} busy={busy} act={act} reload={()=>G(n=>n+1)}/>:<p className={state==='held'?'notice':'muted'}>{away[state]}</p>}
-      <ol aria-label="進捗">{plan.stages.filter(k=>stages[k]).map((k,i)=><li key={i}>{stages[k]}</li>)}</ol>
-      {active(state)&&<p className="muted">進捗は自動で更新されます。</p>}
-      {state==='delivered'&&<button className="primary" onClick={()=>navigate(id,4)}>成果物を見る</button>}
+      {active(state)&&<p role="status">{recordedStages.length>0&&<>最後の記録：<strong>{stages[recordedStages.at(-1)]}</strong> · </>}進捗は自動で更新されます。</p>}
+      <ol aria-label="進捗">{recordedStages.map((k,i)=><li key={i}>{stages[k]}</li>)}</ol>
+      {state==='delivered'&&plan.delivery&&<button className="primary" onClick={()=>go(4)}>成果物を見る</button>}
       {state==='held'&&plan.hold&&<div className="notice"><p><strong>保留の記録</strong>：{plan.hold.reason}</p>{plan.hold.stage&&<p>最後の工程：{plan.hold.stage}。</p>}{plan.hold.testFailure&&<p>{plan.hold.testFailure}</p>}</div>}
       {state==='held'&&<p><a className="button primary" href={`#request=${id}&tab=0`}>相談に戻る</a> <span className="muted">同じ依頼を開きます。この操作では送信しません。</span></p>}
       {state==='held'&&consult&&canCreate!==true&&plan.interruption?.slot!=='held'&&<p>新しい相談の受付は現在確認できません。<a href="#home">ホームで下書きを保存</a>できます。</p>}
       {state==='held'&&!view.stale&&consult&&canCreate===true&&plan.interruption?.slot!=='held'&&<details><summary>新しい依頼として進める場合</summary><button onClick={()=>consult(`前回の依頼（${id.slice(-10)}）を踏まえ、次の進め方を相談したいです：\n`,preview?null:id)}>仕様を引き継いで新しい依頼を作る（まだ送信しません）</button></details>}</>):
-    plan?.delivery?<><PlanSource dialogId={plan.dialogId} revision={plan.revision} resumeFrom={plan.resumeFrom} specificationOrigin={plan.specificationOrigin}/><Delivery id={id} delivery={plan.delivery} consult={consult} preview={preview}/></>:<p>{state==='held'?'作業は保留中です。納品はありません。':'まだ納品されていません。'}</p>}
+    plan?.delivery?<><PlanSource dialogId={plan.dialogId} revision={plan.revision} resumeFrom={plan.resumeFrom} specificationOrigin={plan.specificationOrigin}/><Delivery id={id} delivery={plan.delivery} consult={view.stale?null:consult} preview={preview}/></>:<NextStep step={step} go={go}/>}
   </>;
 }
 function Delivery({id,delivery:d,consult,preview}){
   const changes=Array.isArray(d.changes)?d.changes:[],checks=d.evidence?.[0]?.checks,findings=Array.isArray(d.review?.findings)?d.review.findings:[];
+  const changeLinks=useRef([]),diffSummaries=useRef([]);
+  const openDiff=index=>{
+    const summary=diffSummaries.current[index];
+    if(!summary)return;
+    summary.parentElement.open=true;
+    summary.focus({preventScroll:true});
+    summary.scrollIntoView({block:'start'});
+  };
+  const returnToChange=index=>{
+    const link=changeLinks.current[index];
+    if(!link)return;
+    link.focus({preventScroll:true});
+    link.scrollIntoView({block:'nearest'});
+  };
   return <>
     <p className="notice"><strong>独立検収に合格し、納品されました。元のリポジトリには反映していません。</strong>取り込むかどうかは、内容を確認してあなたが決めます。</p>
     {d.test?.retainedExampleCount>0&&<p>指定した {d.test.retainedExampleCount} 件の例を <code>test/main.test.mjs</code> に収録し、実行して確認しました。</p>}
     <dl className="consent delivery-summary">
-      <div><dt>変更したこと</dt><dd>{changes.length?<ul>{changes.map(x=><li key={x.path}><code>{x.path}</code>：{opLabel[x.op]??x.op}</li>)}</ul>:'変更なし'}</dd></div>
+      <div><dt>変更したこと</dt><dd>{changes.length?<ul className="delivery-change-links">{changes.map((x,index)=><li key={x.path}><button ref={element=>{changeLinks.current[index]=element;}} type="button" onClick={()=>openDiff(index)}><code>{x.path}</code><span>{opLabel[x.op]??x.op}の差分を開く</span></button></li>)}</ul>:'変更なし'}</dd></div>
       <div><dt>確認できたこと</dt><dd><ul><li>テスト：{testText(d.test)}</li><li>実装後レビュー：{d.review?.verdict==='accept'?'承認（別担当）':'承認の記録なし'}{findings.length>0&&`・指摘 ${findings.length}件`}</li><li>独立検収：{d.evidence?.[0]?.verdict==='pass'?`合格${Number.isSafeInteger(checks)?`（${checks}件の確認）`:''}`:'合格の記録なし'}</li></ul>{findings.length>0&&<details><summary>レビューの指摘</summary><ul>{findings.map((f,i)=><li key={i}>{f}</li>)}</ul></details>}</dd></div>
       <div><dt>確認できなかったこと</dt><dd><ul><li>検収例・テストに含まれない入力や使い方での動作</li><li>あなたの実際の環境や元のリポジトリに取り込んだ後の動作</li></ul></dd></div>
     </dl>
-    <h3>差分</h3>
-    {changes.map(x=><details key={x.path}><summary>{x.path}（{opLabel[x.op]??x.op}）</summary>{x.previous!==null&&<><h4>変更前</h4><pre>{x.previous}</pre></>}{x.content!==null&&<><h4>納品内容</h4><pre>{x.content}</pre></>}</details>)}
+    <h3>ファイルごとの差分</h3>
+    {changes.map((x,index)=><details key={x.path} className="delivery-diff"><summary ref={element=>{diffSummaries.current[index]=element;}}><code>{x.path}</code>（{opLabel[x.op]??x.op}）</summary>{x.previous!==null&&<><h4>変更前</h4><pre>{x.previous}</pre></>}{x.content!==null&&<><h4>納品内容</h4><pre>{x.content}</pre></>}<button type="button" className="delivery-return" onClick={()=>returnToChange(index)}>「変更したこと」のこのファイルへ戻る</button></details>)}
     {consult&&<p><button onClick={()=>consult(`納品された成果（依頼 ${id.slice(-10)}）をもとに、次の点を修正したいです：\n`,preview?null:id)}>納品時の仕様を引き継いで修正を相談（まだ送信しません）</button></p>}
   </>;
 }

@@ -18,7 +18,7 @@ import {includedOnly} from '../g4b/codex-funding.mjs';
 import {connectionStatus,providerFor,reported} from './connections.mjs';
 import {interruptedWork} from './interrupted-work.mjs';
 
-export function normalOperation(c,{registration:given={},setup=null}={}){
+export function normalOperation(c,{registration:given={},setup=null,projectConsultationTurnOnce=null}={}){
   // The UI-driven setup supplies the Codex environment; an owner registration may still add
   // work targets (repositories/test/verify) and, for compatibility, its own environment.
   const registration={...given,environment:given.environment??setup?.environment};
@@ -26,7 +26,7 @@ export function normalOperation(c,{registration:given={},setup=null}={}){
   const automaticNew=!!setup&&!repositories.new;
   const registered=mode=>typeof repositories[mode]==='function'&&typeof test==='function'&&typeof verify==='function';
   const autoSchema={...dialogSchema,required:[...dialogSchema.required,'target','entry','symbol','retainedRevision'],properties:{...dialogSchema.properties,target:{type:'string',enum:['undecided','new-node-function','existing','other']},entry:{type:'string'},symbol:{type:'string'},retainedRevision:{type:'string',enum:['preserve','revise']},criteria:{...dialogSchema.properties.criteria,items:{...dialogSchema.properties.criteria.items,properties:{...dialogSchema.properties.criteria.items.properties,cases:{...dialogSchema.properties.criteria.items.properties.cases,items:{...dialogSchema.properties.criteria.items.properties.cases.items,properties:{...dialogSchema.properties.criteria.items.properties.cases.items.properties,messageIncludes:{type:'string'},retainInTest:{type:'boolean'}},required:[...dialogSchema.properties.criteria.items.properties.cases.items.required,'messageIncludes','retainInTest']}}}}}}};
-  const autoInstruction=`相談から実行契約の不足を順番に埋めます。まず新規か既存かと目的・成果物を確認し、次に変更範囲、最後にテストと独立検収で見る入力・期待結果を確認してください。一度に聞くのは進行を妨げる重要な1〜2点だけ。分かる点は既回答・過去の仕様から拾い、既定案を提案し、既回答を再質問しません。新規の文字列入力Node.js関数は target=new-node-function とし、entry（src/で始まり、小文字英字で始まる小文字英数字・_・-だけの.mjsファイル名）、symbol（公開関数名）、各要求に対応する criteria を用意してください。形式の詳細を利用者に設定ファイルやJSONで書かせず、自然文で確認し、構造化はAIが行います。criteria.requirement には対応する要求IDだけを入れ、全要求に検収例を割り当て、重複を除き24件以内（正常例は1件以上）。正常時は expectedJSON、例外時は reject=true。例外メッセージに含むべき文字列があれば各ケースの messageIncludes、なければ空文字。利用者が納品物の test/main.test.mjs に残す例を明示して求めたときだけ、その個別ケースに retainInTest=true を付けます。求められていない例や独立検収だけの例は retainInTest=false とします。既存の隔離テストと独立検収を使い、コマンドやテストコードを渡さないこと。条件がまだ確定していなければ ready=false とし、次に答えるべき質問を reply に書きます。既存リポジトリの作業は${registered('existing')?'登録済みの対象に限ります。':'この環境では未登録です。パスの入力だけで進められるとは言わず、希望を確認してください。'} その他の形式も未対応なら明示し、新規Node.jsへ無断で変更しないでください。`; 
+  const autoInstruction=`相談から実行契約の不足を順番に埋めます。まず新規か既存かと目的・成果物を確認し、次に変更範囲、最後にテストと独立検収で見る入力・期待結果を確認してください。一度に聞くのは進行を妨げる重要な1〜2点だけ。分かる点は既回答・過去の仕様から拾い、既定案を提案し、既回答を再質問しません。新規の文字列入力Node.js関数は target=new-node-function とし、entry（src/で始まり、小文字英字で始まる小文字英数字・_・-だけの.mjsファイル名）、symbol（公開関数名）、各要求に対応する criteria を用意してください。形式の詳細を利用者に設定ファイルやJSONで書かせず、自然文で確認し、構造化はAIが行います。criteria.requirement には対応する要求IDだけを入れ、全要求に検収例を割り当て、重複を除き24件以内（正常例は1件以上）。正常時は expectedJSON、例外時は reject=true。例外メッセージに含むべき文字列があれば各ケースの messageIncludes、なければ空文字。利用者が納品物の test/main.test.mjs に残す例を明示して求めたときだけ、その個別ケースに retainInTest=true を付けます。求められていない例や独立検収だけの例は retainInTest=false とします。既存の隔離テストと独立検収を使い、コマンドやテストコードを渡さないこと。条件がまだ確定していなければ ready=false とし、次に答えるべき質問を reply に書きます。既存リポジトリの作業は${registered('existing')?'登録済みの対象に限ります。':'この環境では未登録です。パスの入力だけで進められるとは言わず、希望を確認してください。'} その他の形式も未対応なら明示し、新規Node.jsへ無断で変更しないでください。`;
   const autoRevisionInstruction=`納品済みの改修で以前残した例を変更または削除する利用者の明示的な希望があるときだけ retainedRevision=revise とし、retainInTest=true の行を最終的に残す全例として指定します。それ以外は retainedRevision=preserve とし、以前残した例はすべて retainInTest=true のまま維持します。`;
   const leaseOk=()=>environment?.lease?.isolated===true&&environment.lease.noAdditionalSpend===true&&typeof environment.lease.settle==='function';
   // Only the Codex transport exists; a role registered for another provider is never sent through it.
@@ -56,7 +56,8 @@ export function normalOperation(c,{registration:given={},setup=null}={}){
   const transport=async request=>{try{return await codexTransport(request);}catch(e){try{environment?.transportFailed?.(request.role==='consultation'?'consultation':'workspace',e);}catch{/* display only */}throw e;}};
   c.db.exec('create table if not exists events(seq integer primary key,kind text,data text,project text not null)');
   const dialog=b3Dialog(c,unconfigured,()=>assert.ok(consultationReady(),'consultation qualification missing'),{
-    workspaceMode:true,qualifyCreate:()=>{},...(automaticNew?{schema:autoSchema,workTargetInstruction:`${autoInstruction}${autoRevisionInstruction}`,workTargetIssue:newWorkTargetIssue}:{}),async turnOnce({id,a,packet,schema,expires}){
+    workspaceMode:true,qualifyCreate:()=>{},...(automaticNew?{schema:autoSchema,workTargetInstruction:`${autoInstruction}${autoRevisionInstruction}`,workTargetIssue:newWorkTargetIssue}:{}),async turnOnce({id,a,packet,schema,expires,projectTurn}){
+      if(projectTurn&&projectConsultationTurnOnce)return projectConsultationTurnOnce({id,a,packet,schema,expires});
       return supervisedConsultationTurn(a,executionBoundary(c,id,a,{consultation:true}),async boundary=>{
         const workspace=fs.mkdtempSync(path.join(c.root,'ws-consult-'));
         const r=await transport({id,a,workspace,role:'consultation',model:editModel,deadline:expires,packet,schema,boundary});
@@ -73,6 +74,8 @@ export function normalOperation(c,{registration:given={},setup=null}={}){
     c.q('select j.state from normal_workspace_requests w join jobs j on j.id=w.job where w.request=?',request):
     c.q('select j.state from normal_workspace_requests w join jobs j on j.id=w.job where w.dialog=?',id);};
   const planState=id=>planForDialog(id)?.state;
+  const workspaceLinked=id=>!!(c.q("select 1 from sqlite_schema where name='project_workspace_requests' and type='table'")&&
+    c.q('select 1 from project_workspace_requests where request_id=?',requestForDialog(id)));
   const hasPlan=id=>!!planForDialog(id);
   // A manual release authorizes the slot for other requests only, including when
   // the interrupted request has more than one conversation.
@@ -85,7 +88,28 @@ export function normalOperation(c,{registration:given={},setup=null}={}){
     select dialog as id from released union
     select m.record_id as id from request_members m join released r on r.request=m.request_id where m.kind='dialog'
   `).all().map(row=>row.id));
-  const core={normalDialog:true,...(setup&&!given.environment?{connectionSetup:{...setup,selectFunding(body){
+  function verifyConsultation(id,confirmed) {
+    assert.ok(planState(id)!=='draft','この会話の仕様には承認待ちの計画があります。');
+    assert.ok(!releasedDialogs().has(id),'この依頼は保留中です。別の依頼から相談してください。');
+    assert.equal(confirmed,fundingMode(),'confirmed funding mode changed');
+  }
+  const projectQualified=()=>projectConsultationTurnOnce!==null||consultationReady();
+  const projectConsultation={
+    create:onCreated=>dialog.create(onCreated),
+    list(id){
+      return dialog.list(id).map(view=>({...view,canSend:!!view.canSend&&projectQualified()&&
+        planState(view.id)!=='draft'&&!releasedDialogs().has(view.id)}));
+    },
+    availability:()=>({canSend:projectQualified(),fundingMode:fundingMode(),
+      ...(projectQualified()?{}:{reason:'AI との接続状態を確認してください。'})}),
+    turn(id,{fundingMode:confirmed,...body},{context,checkContext}){
+      return dialog.turn(id,body,undefined,{context,checkContext,qualify:()=>{
+        verifyConsultation(id,confirmed);
+        assert.ok(projectQualified(),'consultation qualification missing');
+      }});
+    },
+  };
+  const core={normalDialog:true,projectConsultation,...(setup&&!given.environment?{connectionSetup:{...setup,selectFunding(body){
     assert.ok(!c.q('select a from slot')&&!c.q("select id from jobs where state in ('approved','running')"),'cannot change funding during execution');
     return setup.selectFunding(body);
   }}}:{}),
@@ -94,9 +118,8 @@ export function normalOperation(c,{registration:given={},setup=null}={}){
       ...(setup&&!given.environment?{connectionSetup:setup.view()}:{})}),
     dialogs:{create:dialog.create,turn(id,{fundingMode:confirmed=includedOnly,deliverySource,...body}){
     const context=consultationTurn(()=>{
-      assert.ok(planState(id)!=='draft','この会話の仕様には承認待ちの計画があります。');
-      assert.ok(!releasedDialogs().has(id),'この依頼は保留中です。別の依頼から相談してください。');
-      assert.equal(confirmed,fundingMode(),'confirmed funding mode changed');
+      verifyConsultation(id,confirmed);
+      assert.ok(!workspaceLinked(id),'プロジェクトの相談はプロジェクト画面から送信してください。');
       if(deliverySource!==undefined){
         assert.ok(deliverySource&&['digest,request','dialogId,digest,request'].includes(Object.keys(deliverySource).sort().join(','))&&/^req-[a-f0-9-]{36}$/.test(deliverySource.request));
         const context=core.workspaceRequest.savedSpecification(deliverySource.request,{dialogId:deliverySource.dialogId});
@@ -117,11 +140,13 @@ export function normalOperation(c,{registration:given={},setup=null}={}){
     if(body.sameRequest!==true)return dialog.create();
     assert.ok(requestForDialog(id),'source dialog has no explicit request');
     assert.ok(!releasedDialogs().has(id),'元の依頼は保留の記録として保存されています。');
+    assert.ok(!workspaceLinked(id),'プロジェクトの相談はプロジェクト画面から引き継いでください。');
     assert.ok(!hasPlan(id),'この依頼にはすでに作業計画があります。');
     return dialog.carry(id,body);
   },list:()=>{const ready=consultationReady(),released=releasedDialogs();return dialog.list().map(x=>{
     const state=planState(x.id);
     const canCarrySameRequest=!!requestForDialog(x.id)&&!c.q('select a from slot')&&!released.has(x.id)&&!hasPlan(x.id);
+    if(workspaceLinked(x.id))return {...x,canCarrySameRequest:false,canSend:false,sendBlocked:'project-workspace',selectTestExamples:false};
     if(released.has(x.id))return {...x,canCarrySameRequest,canSend:false,sendBlocked:'released-for-other-requests',selectTestExamples:false};
     return {...x,workspaceDraftLocked:state==='draft',selectTestExamples:!state&&automaticNew&&x.revisions.at(-1)?.proposal?.target==='new-node-function',
       canCarrySameRequest,canSend:!!x.canSend&&ready&&state!=='draft',...(state!=='draft'&&x.canSend&&!ready?{sendBlocked:'connection'}:{})};

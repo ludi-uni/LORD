@@ -121,6 +121,17 @@ test('launcher: loopback only, no pairing across restart, and a second start onl
   assert.equal((await post('/api/dialogs',o)).status,200);
   assert.equal((await fetch(o+'/request-ui/')).status,200);
   assert.equal((await fetch(o+'/api/system')).status,200);
+  const localPost=(route,body)=>fetch(o+'/api/'+route,{method:'POST',headers:{Origin:o,'Content-Type':'application/json'},body:JSON.stringify(body)});
+  assert.equal((await localPost('orchestration/connections',{id:'codex',previous:[],classifications:['oss']})).status,200);
+  const p=await (await localPost('orchestration/projects',{name:'Local test',classification:'oss',allowed:['codex'],roles:{planner:'codex',worker:'codex',reviewer:'codex'}})).json();
+  assert.ok(p.id);
+  const workspace='project-workspace/'+p.id;
+  const session=await (await localPost(workspace+'/sessions',{title:'Local draft',key:crypto.randomUUID()})).json();
+  assert.ok(session.id);
+  const goal=await (await localPost(workspace+'/goals',{dialogId:session.id,decisionIds:[],specificationId:null,body:{
+    purpose:'Draft only',requirements:['Record'],successCriteria:['Readable'],scope:['Local'],constraints:[],delegation:[],budget:{maxCalls:0,maxRuns:0,maxJPY:0}
+  }})).json();
+  assert.ok(goal.id);
   const again=await start();assert.equal(again.exited,true);assert.match(again.out,/既に起動しています/);
   const otherRoot=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'lord-ux-other-root-'));t.after(()=>fs.rmSync(otherRoot,{recursive:true,force:true,maxRetries:10,retryDelay:200}));
   const differentRoot=await start({LORD_PHASE1_ROOT:otherRoot});assert.equal(differentRoot.exited,true);assert.match(differentRoot.err,/使用元を、このデータフォルダーの LORD と確認できません/);assert.equal(fs.existsSync(path.join(otherRoot,'lord-instance.lock')),false);
@@ -134,6 +145,11 @@ test('launcher: loopback only, no pairing across restart, and a second start onl
   fs.writeFileSync(asset,'// restored');
   one.p.kill();await new Promise(r=>one.p.once('exit',r));
   const two=await start();assert.ok(two.ready);
+  const saved=await (await fetch(o+'/api/'+workspace)).json();
+  assert.equal(saved.sessions[0].id,session.id);
+  assert.equal(saved.goals[0].id,goal.id);
+  assert.equal(saved.goals[0].state,'draft');
+  assert.deepEqual(saved.runs,[]);
   assert.equal((await fetch(o+'/api/system')).status,200,'no code or cookie is required after restart');
 });
 
