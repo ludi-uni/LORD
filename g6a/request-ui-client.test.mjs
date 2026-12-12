@@ -292,3 +292,19 @@ test('manual release confirmation is invalidated on binding changes and restores
   assert.match(source,/停止を再確認しました。最新の状態表示を確認してください。/);
   assert.match(source,/対象はこの依頼に限りません。再送はしません。/);
 });
+
+test('cleanup UI explains protected paths before approval and lets held runs read only the current folder state',()=>{
+  const source=fs.readFileSync(new URL('./request-ui/project-orchestration.jsx',import.meta.url),'utf8');
+  const choices=source.slice(source.indexOf('function CleanupChoices('),source.indexOf('function HeldCleanupPathCheck('));
+  const held=source.slice(source.indexOf('function HeldCleanupPathCheck('),source.indexOf('function cleanupFileState('));
+  assert.match(choices,/<CleanupPathCheck check=\{options\.pathCheck\}\/>/);
+  assert.match(source,/function CleanupPathCheck\(\{check,atRun=false\}\)/);
+  assert.match(source,/未追跡の生成キャッシュ \{excluded\} 件を照合から除外しました。ファイルは削除しません/);
+  assert.match(choices,/整理対象を再確認/);
+  assert.match(source,/整理を依頼しない場合は、新しい依頼で「この依頼で整理状況・Git状態を確認」をオフにしてください/);
+  assert.match(held,/check\?\.phase==='before'&&check\?\.status==='legacy'/);
+  assert.match(held,/request\('orchestration\/projects\/'\+encodeURIComponent\(projectId\)\+'\/cleanup-options'\)/);
+  assert.match(held,/現在のフォルダを確認/);
+  assert.match(held,/依頼の再送には、新しい承認が必要です/);
+  assert.match(source,/<HeldCleanupPathCheck projectId=\{projectId\} check=\{run\.cleanupPathCheck\}\/>/);
+});

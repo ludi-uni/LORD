@@ -6,7 +6,7 @@ import {checkWorkerDirectory} from './swe2-worker-directory.mjs';
 import {trustedProjectFiles,TrustedProjectFileError} from './trusted-project-files.mjs';
 import {inspectGeneratedCargoTarget,deleteGeneratedCargoTarget,GeneratedCargoTargetError} from './generated-cargo-target.mjs';
 import {inspectTempIgnoreRule,appendTempIgnoreRule} from './temp-ignore-rule.mjs';
-import {captureCleanupManifest,compareCleanupManifests,inspectCleanupGit,CleanupGitError} from './cleanup-git.mjs';
+import {captureCleanupManifest,compareCleanupManifests,inspectCleanupGit,inspectCleanupPaths,CleanupGitError} from './cleanup-git.mjs';
 import {workspaceStage,workspaceOperationLabels,WorkspaceStageError,canInspectWorkspace} from './trusted-workspace-stage.mjs';
 import {projectFolders,ProjectFolderError} from './project-folders.mjs';
 import {createHash,randomUUID} from 'node:crypto';
@@ -325,7 +325,13 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
     let ignoreTemp;
     try{const v=inspectTempIgnoreRule(projectAbsolutePath(p));ignoreTemp={eligible:v.eligible&&!v.alreadyIgnored,alreadyIgnored:v.alreadyIgnored};}
     catch{ignoreTemp={eligible:false,reason:'無視設定の状態を確認できません。'};}
-    return {ignoreTemp,receipts:receipts.map(({restoreRef,path})=>({restoreRef,path})),
+    let pathCheck;
+    try{pathCheck=inspectCleanupPaths(projectAbsolutePath(p));}
+    catch(error){
+      if(!(error instanceof CleanupGitError))throw error;
+      pathCheck={status:'unavailable'};
+    }
+    return {ignoreTemp,pathCheck,receipts:receipts.map(({restoreRef,path})=>({restoreRef,path})),
       cargoTargets:[{path:cargo.path,eligible:cargo.eligible===true,...(Number.isInteger(cargo.entries)?{entries:cargo.entries,bytes:cargo.bytes}:{}),
         ...(cargo.eligible===true?{}:{reason:cargo.reason??'削除条件を確認できません。'})}]};
   }
@@ -383,7 +389,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
     }
     return [...paths].sort();
   }
-  function cleanupManifestComparison(id,p){
+  function cleanupManifestComparison(id,p,onProtected){
     const baseline=cleanupBaseline(id);
     if(!baseline)return {comparison:{complete:false,reason:'baseline-missing',preserved:[],targets:[],unexpected:[],preservedCount:0,targetCount:0,unexpectedCount:0,changedCount:0},gate:{complete:false,unexpectedCount:0}};
     let after;
@@ -392,6 +398,9 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
       if(error instanceof CleanupGitError)return {baseline:{captured:baseline.captured,coverage:baseline.manifest.coverage},comparison:{complete:false,reason:'current-unavailable',preserved:[],targets:[],unexpected:[],preservedCount:0,targetCount:0,unexpectedCount:0,changedCount:0},gate:{complete:false,unexpectedCount:0}};
       throw error;
     }
+    // Only the final owner audit gets path hints. The returned summary is also
+    // sent to CLI reviewers and must not contain protected names.
+    if(after.pathCheck)onProtected?.(after.pathCheck);
     const full=compareCleanupManifests(baseline.manifest,after,successfulCleanupPaths(id));
     // Keep the complete decision and its digest; only the displayed sample is bounded.
     function sample(items=[]){
@@ -862,11 +871,16 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
       ? (JSON.parse(lastReviewer.proof??'{}').fileOperations??[]).findLast(op=>op.action==='cleanup-files-final')?.manifest
       : null;
     const observedPaths=s.cleanupManifestVersion===1?successfulCleanupPaths(id):[];
+    const cleanupPathCheck=s.cleanupManifestVersion===1&&r.state==='held'
+      ? JSON.parse(lastAttempt?.proof??'{}').cleanupPathCheck??
+        (r.reason?.startsWith('整理前のファイル別状態を記録できません。保護されたパス')?{phase:'before',status:'legacy'}:null)
+      : null;
     return {id,projectId:r.project,state:r.state,createdAt:r.created,task:s.task,classification:s.classification,due:s.due,digest:hash(id+r.body),reason:displayReason,
       ...(s.stageFileActions?{stageFileActions:s.stageFileActions}:{}),
       ...(s.cleanupSelection?{cleanupSelection:{...(s.cleanupSelection.ignoreTemp?{ignoreTemp:true}:{}),receipts:s.cleanupSelection.receipts.map(({restoreRef,path})=>({restoreRef,path})),
         cargoTargets:s.cleanupSelection.cargoTargets.map(({path,entries,bytes})=>({path,entries,bytes}))}}:{}),
       ...(s.cleanupManifestVersion===1?{cleanupManifestVersion:1}:{}),
+      ...(cleanupPathCheck?{cleanupPathCheck}:{}),
       ...(lastManifest?{cleanupComparison:{...lastManifest,observedPathCount:observedPaths.length,observedPaths:observedPaths.slice(0,100)}}:{}),
       ...(s.executionLeaseMs?{executionWindowMs:s.executionLeaseMs,...(r.state==='running'&&r.approval!==null?{executionExpiresAt:r.due}:{})}:{}),
       ...(s.goalMode?{goalMode:true,goalLimits:s.goalLimits,goalProgress,...(ownerQuestion?{ownerQuestion}:{})}:{}),
@@ -943,7 +957,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
     const goalOperations=grantedGoalOperations(spec);
     const stop=spec.executionLeaseMs?new AbortController():null;
     if(stop)runStops.set(id,stop);
-    let receivedGoalReply=null;
+    let receivedGoalReply=null,preflightIssue=null;
     const queue=spec.routes.map((route,index)=>({route,index,iteration:0}));
     const qualified=spec.task===qualificationTask,callCounts=Object.fromEntries((qualified?spec.routes:[]).map(route=>[route.role,0]));
     let predecessorAttemptId=null;
@@ -1048,6 +1062,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
               if(error instanceof CleanupGitError)throw new OrchestrationError('整理前のファイル別状態を記録できません。Git の状態を確認してください。');
               throw error;
             }
+            if(manifest.pathCheck)preflightIssue=manifest.pathCheck;
             requireValue(manifest.complete===true,'整理前のファイル別状態を記録できません。'+cleanupManifestReason(manifest.reason)+' 今回の整理は開始していません。');
             c.tx(()=>{
               const frozen={receipts:spec.cleanupSelection?.receipts?.map(({restoreRef,path,restoreDigest})=>({restoreRef,path,restoreDigest}))??[],cargoTargets:spec.cleanupSelection?.cargoTargets?.map(({path,treeDigest})=>({path,treeDigest}))??[],ignoreTemp:spec.cleanupSelection?.ignoreTemp?.beforeDigest??null};
@@ -1240,11 +1255,13 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
           const current=project(spec.projectId);
           validateRoute(current,route,spec);
           trustedRun(current,spec);
-          const manifestReport=cleanupManifestComparison(id,current),comparison=manifestReport.comparison;
+          let finalIssue;
+          const manifestReport=cleanupManifestComparison(id,current,check=>{finalIssue=check;}),comparison=manifestReport.comparison;
           finalManifestGate=manifestReport.gate;
           const manifest=comparison;
           c.tx(()=>{
             const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}');
+            if(finalIssue)proof.cleanupPathCheck={phase:'after',...finalIssue};
             proof.fileOperations=[...(proof.fileOperations??[]),{action:'cleanup-files-final',path:'scope',digest:hash(JSON.stringify(manifest)),complete:comparison.complete===true&&manifest.unexpectedCount===0,manifest}];
             c.u('update attempts set proof=? where a=?',JSON.stringify(proof),attempt);
           });
@@ -1319,6 +1336,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
         const message=revoked?revokedReason:diagnostic?.localOutcome==='timeout'?'Claude計画の実行が時間切れになりました。結果を照合できないため実行枠を保持しています。診断情報を確認してください。':contact?'送信後の結果を確定できません。実行枠を保持しました。':error instanceof WorkspaceStageError?labels[activeRoute.role]+'：'+error.message:spec.goalMode?(error instanceof GoalLoopError||error instanceof OrchestrationError?error.message:'ゴールの工程を確認できません。操作記録を確認してください。'):spec.folderAccess?'フォルダ操作または次の工程を続けられませんでした。操作記録を確認してください。':'送信前に接続・許可・期限を確認してください。';
         const attemptState=contact?'unknown':(qualified||spec.normalPermissionId)?'rejected':returned?'collected':'rejected';
         const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}');
+        if(preflightIssue)proof.cleanupPathCheck={phase:'before',...preflightIssue};
         if(error instanceof GoalLoopError&&receivedGoalReply?.attempt===attempt&&!contact){
           const table=receivedGoalReply.iteration===0?'orch_stages':'orch_goal_iterations';
           c.u('update '+table+' set output=? where run=? and attempt=? and output is null',receivedGoalReply.output,id,attempt);

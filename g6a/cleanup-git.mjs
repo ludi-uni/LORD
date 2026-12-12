@@ -1,6 +1,6 @@
 // Read-only, bounded Git evidence for a trusted project cleanup decision.
-// It exposes counts only. Paths from the worktree or any linked worktree never
-// leave this module.
+// Model-facing reports use counts. Only the project owner receives bounded
+// relative hints about protected names outside the comparison.
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {closeSync,existsSync,fstatSync,lstatSync,openSync,readSync,realpathSync} from 'node:fs';
@@ -53,23 +53,12 @@ function ignored(project,relative) {
   const result=runCleanupGit(project,['check-ignore','--no-index','-q','--',relative.endsWith('/')?relative:relative+'/'],{allowFailure:true});
   return result.status===0;
 }
-function statusCounts(text) {
-  const counts={staged:0,unstaged:0,untracked:0};
-  for(const row of text.split(/\r?\n/)){
-    if(!row)continue;
-    if(row.startsWith('??')){counts.untracked++;continue;}
-    if(row.length<3)fail('Git の状態を確認できません。');
-    if(row[0]!==' '&&row[0]!=='?')counts.staged++;
-    if(row[1]!==' ')counts.unstaged++;
-  }
-  return counts;
-}
 export function inspectCleanupGit(root) {
   const project=verifyCleanupGitRoot(root);
-  const status=statusCounts(runCleanupGit(project,['status','--porcelain=v1','--untracked-files=all','--ignore-submodules=all','--no-renames']).stdout);
+  const {counts:status}=manifestStatus(project);
   const worktrees=runCleanupGit(project,['worktree','list','--porcelain']).stdout.split(/\r?\n/).filter(line=>line.startsWith('worktree ')).length;
   const target='ui-bakeoff/target',temp='temp';
-  const result={status:{...status,clean:status.staged===0&&status.unstaged===0&&status.untracked===0},ignore:{target:{exists:existsSync(path.join(project,...target.split('/'))),ignored:ignored(project,target)},temp:{exists:existsSync(path.join(project,temp)),ignored:ignored(project,temp)}},worktrees};
+  const result={status:{...status,clean:status.staged===0&&status.unstaged===0&&status.untracked===0&&status.excludedCaches===0},ignore:{target:{exists:existsSync(path.join(project,...target.split('/'))),ignored:ignored(project,target)},temp:{exists:existsSync(path.join(project,temp)),ignored:ignored(project,temp)}},worktrees};
   return {...result,digest:digest(result)};
 }
 
@@ -84,21 +73,72 @@ function gitRelative(relative) {
     relative.split('/').some(part=>!part||part==='.'||part==='..'))fail('Git の状態を確認してください。');
   return relative;
 }
+// Match generated leaves, not entire directories. Never read cache contents
+// or give file operations permission to enter a cache. Other path components
+// must still pass the normal checks for private and reserved names.
+function generatedCache(project,relative){
+  const parts=relative.split('/');
+  const index=parts.findIndex(name=>['__pycache__','.pytest_cache','.ruff_cache'].includes(name));
+  if(index<0)return false;
+  const leaf=parts.slice(index+1).join('/');
+  const known=parts[index]==='__pycache__'
+    ?/^[\p{L}\p{N}_][\p{L}\p{M}\p{N}_.-]*\.(?:cpython-\d{2,4}t?|pypy\d{2,4}(?:-pp\d{2,4})?)(?:\.opt-\d+|-pytest-\d+(?:\.\d+){1,3})?\.pyc$/u.test(leaf)
+    :parts[index]==='.pytest_cache'
+      ?/^(?:CACHEDIR\.TAG|v\/cache\/(?:nodeids|lastfailed|stepwise))$/.test(leaf)
+      :/^(?:CACHEDIR\.TAG|\d+\.\d+\.\d+\/\d+)$/.test(leaf);
+  if(!known)return false;
+  try{
+    trustedRelativeParts(parts.filter((_,i)=>i!==index).join('/'));
+    let current=project;
+    for(const [i,part] of parts.entries()){
+      current=path.join(current,part);
+      const info=lstatSync(current);
+      if(info.isSymbolicLink()||(i===parts.length-1?(!info.isFile()||info.nlink!==1):!info.isDirectory()))return false;
+    }
+    return realpathSync(current)===current;
+  }catch{return false;}
+}
+function ownerPathHint(relative){
+  // Identify the first protected component without disclosing descendants.
+  const parts=relative.split('/'),visible=[];
+  for(const name of parts){
+    visible.push(name);
+    try{trustedRelativeParts(name);}catch{break;}
+  }
+  const hint=visible.join('/').replace(/[\p{Cc}\p{Cf}]/gu,'�').replace(/[A-Za-z0-9_-]{32,}/g,'…');
+  const suffix=visible.length<parts.length?'/…':'';
+  return hint.length>196?hint.slice(0,195)+'…':hint+suffix;
+}
 function manifestStatus(project) {
   const text=runCleanupGit(project,['status','--porcelain=v1','-z','--untracked-files=all','--ignore-submodules=all','--no-renames'],{maxBuffer:4*1024*1024}).stdout;
-  const result=[];
+  const states=[],paths=new Set();
+  const counts={staged:0,unstaged:0,untracked:0,excludedCaches:0};
+  let protectedCount=0;
   for(const row of text.split('\0')){
     if(!row)continue;
     if(row.length<4||row[2]!==' ')fail('Git の状態を確認してください。');
     const code=row.slice(0,2),raw=gitRelative(row.slice(3));
-    // LORD's private recovery area is not user work and is handled by its own
-    // audited restore/purge records. It must never become model-visible here.
+    // LORD recovery files are accounted for by their own restore/purge records.
     if(raw.startsWith('.lord-trash/'))continue;
-    const relative=safeRelative(raw);
-    if(code==='??')result.push({path:relative,state:'untracked'});
-    else result.push({path:relative,state:code});
+    if(code==='??'&&generatedCache(project,raw)){counts.excludedCaches++;continue;}
+    if(code==='??')counts.untracked++;
+    else{if(code[0]!==' ')counts.staged++;if(code[1]!==' ')counts.unstaged++;}
+    try{states.push({path:safeRelative(raw),state:code==='??'?'untracked':code});}
+    catch(error){
+      if(error.message!=='protected-path')throw error;
+      protectedCount++;
+      if(paths.size<5)paths.add(ownerPathHint(raw));
+    }
   }
-  return result.sort((a,b)=>a.path.localeCompare(b.path));
+  const pathCheck={status:protectedCount?'blocked':'ok',excludedCount:counts.excludedCaches,protectedCount,paths:[...paths]};
+  return {states:states.sort((a,b)=>a.path.localeCompare(b.path)),counts,pathCheck};
+}
+export function inspectCleanupPaths(root){
+  return manifestStatus(verifyCleanupGitRoot(root)).pathCheck;
+}
+function blockedManifest(pathCheck){
+  const value={complete:false,reason:'protected-path',entries:[],coverage:{entries:0,bytes:0}};
+  return {...value,digest:digest(value),pathCheck};
 }
 function indexEntries(project) {
   const result=new Map();
@@ -146,15 +186,20 @@ function identity(project,relative,budget) {
 // if any, is safe to show a reviewer. File contents never leave this module.
 export function captureCleanupManifest(root) {
   try{
-    const project=verifyCleanupGitRoot(root),head=runCleanupGit(project,['rev-parse','--verify','HEAD']).stdout.trim(),states=manifestStatus(project),index=indexEntries(project),flags=indexFlags(project);
+    const project=verifyCleanupGitRoot(root),head=runCleanupGit(project,['rev-parse','--verify','HEAD']).stdout.trim();
+    const {states,pathCheck}=manifestStatus(project);
+    if(pathCheck.protectedCount)return blockedManifest(pathCheck);
+    const index=indexEntries(project),flags=indexFlags(project);
     if(states.length>manifestEntryLimit){
       const value={complete:false,reason:'entry-limit',entries:[],coverage:{entries:0,bytes:0}};return {...value,digest:digest(value)};
     }
     const budget={used:0};
     const entries=states.map(({path:relative,state})=>({path:relative,state,...(index.has(relative)?{index:index.get(relative)}:{}),identity:identity(project,relative,budget)}));
-    const unchanged=head===runCleanupGit(project,['rev-parse','--verify','HEAD']).stdout.trim()&&flags===indexFlags(project)&&JSON.stringify(states)===JSON.stringify(manifestStatus(project))&&JSON.stringify([...index])===JSON.stringify([...indexEntries(project)]);
+    const recheck=manifestStatus(project);
+    if(recheck.pathCheck.protectedCount)return blockedManifest(recheck.pathCheck);
+    const unchanged=head===runCleanupGit(project,['rev-parse','--verify','HEAD']).stdout.trim()&&flags===indexFlags(project)&&JSON.stringify(states)===JSON.stringify(recheck.states)&&JSON.stringify([...index])===JSON.stringify([...indexEntries(project)]);
     if(!unchanged){const value={complete:false,reason:'state-changed',entries:[],coverage:{entries:0,bytes:0}};return {...value,digest:digest(value)};}
-    const value={complete:true,head,entries,coverage:{entries:entries.length,bytes:budget.used}};return {...value,digest:digest(value)};
+    const value={complete:true,head,entries,coverage:{entries:entries.length,bytes:budget.used,excludedCaches:pathCheck.excludedCount}};return {...value,digest:digest(value)};
   }catch(error){
     if(['manifest-limit','protected-path'].includes(error?.message)){
       const value={complete:false,reason:error.message==='protected-path'?'protected-path':'byte-limit',entries:[],coverage:{entries:0,bytes:0}};return {...value,digest:digest(value)};
@@ -167,6 +212,7 @@ function selected(targets) {
   try{return new Set(targets.map(safeRelative));}catch{fail('整理対象を確認してください。');}
 }
 export function compareCleanupManifests(before,after,targets=[]) {
+  if(before?.reason==='protected-path'||after?.reason==='protected-path')return {complete:false,reason:'protected-path'};
   if(!before?.complete||!after?.complete||!Array.isArray(before?.entries)||!Array.isArray(after?.entries))return {complete:false,reason:'incomplete-manifest'};
   if(before.head!==after.head)return {complete:false,reason:'head-changed'};
   const allowed=selected(targets),old=new Map(before.entries.map(entry=>[entry.path,entry])),next=new Map(after.entries.map(entry=>[entry.path,entry]));

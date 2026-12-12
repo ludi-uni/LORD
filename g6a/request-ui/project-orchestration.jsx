@@ -84,16 +84,36 @@ function FileActionChoices({role,label,value,onChange}){
 function cargoSize(item){
   return Number.isSafeInteger(item.bytes)?`（${item.entries}項目・${(item.bytes/1e9).toFixed(2)} GB）`:'';
 }
+function CleanupPathCheck({check,atRun=false}){
+  if(!check||typeof check!=='object')return null;
+  const paths=[...new Set(array(check.paths).filter(path=>typeof path==='string'&&path))];
+  const excluded=Number.isSafeInteger(check.excludedCount)&&check.excludedCount>0?check.excludedCount:0;
+  const protectedCount=Number.isSafeInteger(check.protectedCount)&&check.protectedCount>0?check.protectedCount:0;
+  const cacheNote=excluded>0&&<p className="muted">未追跡の生成キャッシュ {excluded} 件を照合から除外しました。ファイルは削除しません。</p>;
+  if(check.status==='ok')return <div role="status"><p>現在の Git の変更に、整理を妨げる保護対象はありません。</p>{cacheNote}</div>;
+  if(check.status==='unavailable')return <p role="status">現在の Git の状態を確認できません。管理PCで登録先が Git リポジトリのルートか確認してください。</p>;
+  if(check.status!=='blocked')return null;
+  const timing=atRun?(check.phase==='after'?'整理後':'整理前'):'現在のフォルダ';
+  return <div className="notice" role="status"><p><strong>{timing}の保護対象{protectedCount>0&&` ${protectedCount} 件`}</strong></p>
+    {paths.length>0&&<ul>{paths.map(path=><li key={path}><code style={{overflowWrap:'anywhere'}}>{path}</code></li>)}</ul>}
+    {protectedCount>paths.length&&<p>保護されたパスは一部のみ表示しています。</p>}
+    {cacheNote}
+    <p>管理PCで該当する変更を確認してください。生成物だけなら、必要に応じて Git の除外設定を見直してください。</p>
+    <p>整理を依頼しない場合は、新しい依頼で「この依頼で整理状況・Git状態を確認」をオフにしてください。</p>
+  </div>;
+}
 function CleanupChoices({projectId,value,onChange,canDelete,canEdit}){
   const [options,setOptions]=useState(null),[error,setError]=useState('');
+  const [revision,setRevision]=useState(0);
   useEffect(()=>{
+    setOptions(null);setError('');
     if(!value)return;
     const controller=new AbortController();
     request('orchestration/projects/'+encodeURIComponent(projectId)+'/cleanup-options',{signal:controller.signal})
       .then(v=>{if(!controller.signal.aborted){setOptions(v);setError('');}})
       .catch(e=>{if(!controller.signal.aborted)setError(e.message);});
     return ()=>controller.abort();
-  },[projectId,!!value]);
+  },[projectId,!!value,revision]);
   function toggle(key,id){
     onChange({...value,[key]:value[key].includes(id)?value[key].filter(x=>x!==id):[...value[key],id]});
   }
@@ -102,13 +122,36 @@ function CleanupChoices({projectId,value,onChange,canDelete,canEdit}){
     {value&&<><p>整理前のファイル別の状態を記録し、独立レビューで操作対象とそれ以外の変更を照合します。完全削除する対象は依頼ごとに選びます。</p>
       {!canDelete&&<p>削除する場合は、実装担当に「完全削除」を許可してください。</p>}
       {error?<p role="status">{error}</p>:!options?<p role="status">対象を確認中…</p>:<>
+        <CleanupPathCheck check={options.pathCheck}/>
         <label className="check"><input type="checkbox" checked={value.ignoreTemp===true} disabled={!canEdit||!options.ignoreTemp?.eligible} onChange={e=>onChange({...value,ignoreTemp:e.target.checked})}/>ルートの .gitignore に /temp/ を追記する{options.ignoreTemp?.alreadyIgnored?'（除外済み）':''}</label>
         <strong>退避済みの項目</strong>{array(options.receipts).length===0&&<p>対象なし</p>}
         {array(options.receipts).map(item=><label key={item.restoreRef} className="check"><input type="checkbox" disabled={!canDelete} checked={value.receipts.includes(item.restoreRef)} onChange={()=>toggle('receipts',item.restoreRef)}/>{item.path}（記録 {item.restoreRef.slice(-8)}）</label>)}
         <strong>Cargoの生成物</strong>{array(options.cargoTargets).map(item=><label key={item.path} className="check"><input type="checkbox" disabled={!canDelete||!item.eligible} checked={value.cargoTargets.includes(item.path)} onChange={()=>toggle('cargoTargets',item.path)}/>{item.path}{cargoSize(item)}{!item.eligible&&'（'+(item.reason||'選択できません')+'）'}</label>)}
       </>}
+      {(options||error)&&<button type="button" onClick={()=>setRevision(n=>n+1)}>整理対象を再確認</button>}
     </>}
   </fieldset>;
+}
+
+function HeldCleanupPathCheck({projectId,check}){
+  const [current,setCurrent]=useState(null),[pending,setPending]=useState(false),[error,setError]=useState('');
+  const blocked=check?.status==='blocked';
+  const legacy=check?.phase==='before'&&check?.status==='legacy';
+  if(!blocked&&!legacy)return null;
+  async function reread(){
+    if(pending)return;
+    setPending(true);setCurrent(null);setError('');
+    try{
+      const value=await request('orchestration/projects/'+encodeURIComponent(projectId)+'/cleanup-options');
+      setCurrent(value?.pathCheck??{status:'unavailable'});
+    }catch(cause){setError(cause.message);}
+    finally{setPending(false);}
+  }
+  return <section className="notice" aria-label="整理停止の確認"><h3>整理が保留になった理由</h3>
+    {legacy?<p>整理前の確認で保護対象が見つかりました。当時のパス名は記録されていません。</p>:<CleanupPathCheck check={check} atRun/>}
+    <p>現在の登録先を読み取り専用で確認できます。依頼の再送には、新しい承認が必要です。</p>
+    <button type="button" disabled={pending} onClick={()=>void reread()}>{pending?'現在のフォルダを確認中…':'現在のフォルダを確認'}</button>
+    {error&&<p role="status">{error}</p>}{current&&<CleanupPathCheck check={current}/>}</section>;
 }
 
 function cleanupFileState(value){
@@ -130,6 +173,7 @@ function CleanupComparison({record}){
     const reason=result?.reason??record.reason;
     const detail={
       'head-changed':'作業中にGitの基準コミットが変わりました。',
+      'protected-path':'整理後に保護されたパスが見つかりました。',
       'comparison-limit':'変更が多く、すべての差分を表示できません。',
       'baseline-missing':'開始時点のファイル別記録がありません。'
     }[reason]??'開始時点またはレビュー時点の状態を最後まで確認できませんでした。';
@@ -755,7 +799,7 @@ function RestoreTrashedFile({runId,operation,reload}){
   return <> <button type="button" disabled={state==='saving'} onClick={restore}>{state==='saving'?'復元中…':'元の場所に復元'}</button>{error&&<span role="status"> {error}</span>}</>;
 }
 
-function RunDetail({run,onChanged,busy,connections,headingRef,startBlock,refreshStatus,onReuse,hasInput,normalPermissionId,normalPermissionReady}){
+function RunDetail({run,projectId,onChanged,busy,connections,headingRef,startBlock,refreshStatus,onReuse,hasInput,normalPermissionId,normalPermissionReady}){
   const [error,setError]=useState(null),[approving,setApproving]=useState(false),[confirmRevoke,setConfirmRevoke]=useState(false),[revoking,setRevoking]=useState(false),[revoked,setRevoked]=useState(false);
   const [,refreshDeadline]=useState(0);
   const [settingsReturn,setSettingsReturn]=useState(null);
@@ -832,6 +876,7 @@ function RunDetail({run,onChanged,busy,connections,headingRef,startBlock,refresh
       {run.cleanupSelection.receipts.length+run.cleanupSelection.cargoTargets.length>0&&<><strong>追加で完全削除を許可する対象</strong>
         <ul>{run.cleanupSelection.receipts.map(x=><li key={x.restoreRef}>退避済み：{x.path}（記録 {x.restoreRef.slice(-8)}）</li>)}{run.cleanupSelection.cargoTargets.map(x=><li key={x.path}>生成物：{x.path}{cargoSize(x)}</li>)}</ul><p>削除後は復元できません。</p></>}
     </section>}
+    {run.state==='held'&&<HeldCleanupPathCheck projectId={projectId} check={run.cleanupPathCheck}/>}
     <CleanupComparison record={run.cleanupComparison}/>
     {draft&&run.stageFileActions&&<section className="notice"><h3>承認する整理操作</h3>
       {['planner','worker'].filter(role=>run.stageFileActions[role]?.length).map(role=><p key={role}>{roleLabel(role)}：{run.stageFileActions[role].map(action=>fileActionNames[action]).join('、')}</p>)}
@@ -1063,7 +1108,7 @@ function ProjectRuns({project,goalLimits,targetRunId,system,session,connections,
   },[detail]);
   const choose=(id,fromHistory=false)=>{setReturnId(null);setHistoryOrigin(fromHistory?id:null);pendingFocus.current=id;setError(null);setDetailError('');setDetailPending(true);setDetail(null);setSelected(id);if(id===selected)rereadDetail();};
   const create=async event=>{event.preventDefault();setError(null);if(!task.trim())return setError('実行する内容を入力してください。');if(taskBytes>6000)return setError('本文を6000バイト以内に短くしてください。');setCreating(true);try{const value=await request(`orchestration/projects/${encodeURIComponent(project.id)}/runs`,{body:{task:task.trim(),...(cleanupSelection?{cleanupSelection}:{}),...(goalMode?{goalMode:true,...(callOptions.length?{goalMaxCalls:selectedMaxCalls}:{})}:{}),expectedFolderBinding:binding,expectedPermissionGeneration:project.permissionGeneration??0,...(folderTrusted?{folderAccess,stageAccess,...(hasFileActions?{stageFileActions}:{})}:{})}});if(typeof value?.id!=='string')throw Error('作成結果を確認できませんでした。');session.clearTextIfCurrent(project.id,draft,projectDraft(undefined,project));setCleanupDraft(null);rereadList();choose(value.id);}catch(cause){setError(cause.message);if(cause.status===409)onRefreshProject();}finally{setCreating(false);}};
-  const runPanel=<>{error&&<p className="notice" role="status">{error}</p>}{listError&&<p role="status" className="notice">実行履歴を更新できませんでした。{listError} <button onClick={rereadList}>履歴を再取得</button></p>}{selected&&detailError&&<p role="status" className="notice">実行詳細を更新できませんでした。{detail&&'前回取得した記録を表示しています。'}{detailError} <button onClick={refreshSelectedDetail}>実行詳細を再取得</button></p>}{historyOrigin&&selected===historyOrigin&&<button type="button" className="return-list" onClick={returnToHistory}>‹ 実行履歴に戻る</button>}<RunDetail onReuse={reuse} hasInput={task.length>0} startBlock={projectStartBlock(system,{qualificationEligible:detail?.id===selected&&(detail?.qualificationEligible===true||(typeof project.normalPermissionId==='string'&&project.normalPermissionId.length>0&&detail?.normalPermissionEligible===true&&detail?.normalPermissionId===project.normalPermissionId))})} refreshStatus={refreshStatus} headingRef={headingRef} connections={connections} normalPermissionId={project.normalPermissionId} normalPermissionReady={normalPermissionsReady&&project.normalWorkspaceReady===true} key={selected} run={detail?.id===selected?detail:null} busy={busy||detailPending||!!detailError} onChanged={refreshSelectedDetail}/></>;
+  const runPanel=<>{error&&<p className="notice" role="status">{error}</p>}{listError&&<p role="status" className="notice">実行履歴を更新できませんでした。{listError} <button onClick={rereadList}>履歴を再取得</button></p>}{selected&&detailError&&<p role="status" className="notice">実行詳細を更新できませんでした。{detail&&'前回取得した記録を表示しています。'}{detailError} <button onClick={refreshSelectedDetail}>実行詳細を再取得</button></p>}{historyOrigin&&selected===historyOrigin&&<button type="button" className="return-list" onClick={returnToHistory}>‹ 実行履歴に戻る</button>}<RunDetail projectId={project.id} onReuse={reuse} hasInput={task.length>0} startBlock={projectStartBlock(system,{qualificationEligible:detail?.id===selected&&(detail?.qualificationEligible===true||(typeof project.normalPermissionId==='string'&&project.normalPermissionId.length>0&&detail?.normalPermissionEligible===true&&detail?.normalPermissionId===project.normalPermissionId))})} refreshStatus={refreshStatus} headingRef={headingRef} connections={connections} normalPermissionId={project.normalPermissionId} normalPermissionReady={normalPermissionsReady&&project.normalWorkspaceReady===true} key={selected} run={detail?.id===selected?detail:null} busy={busy||detailPending||!!detailError} onChanged={refreshSelectedDetail}/></>;
   if(targetRunId)return <>{!detail&&!detailError&&<p role="status">実行を読み込み中…</p>}{runPanel}</>;
   return <>
     <form className="panel start" onSubmit={create}><h2>依頼本文</h2>{canLoop&&<label className="check"><input type="checkbox" checked={goalMode} onChange={event=>session.update(project.id,{...draft,goalMode:event.target.checked})}/>ゴールまで進める</label>}
