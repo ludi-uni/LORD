@@ -6,6 +6,8 @@ import {projectStartBlock,projectStartGuidance,validRunDeadline,watchRunDeadline
 import React,{useEffect,useLayoutEffect,useRef,useState,useSyncExternalStore} from 'react';
 import {createPortal} from 'react-dom';
 import {ProjectWorkspace} from './project-workspace.jsx';
+import {ProjectDirectory,useProjectOrder} from './project-directory.jsx';
+import {ExpiryCountdown} from './expiry-countdown.jsx';
 
 const classifications={oss:'OSS（公開可能）',closed:'クローズドソース（非公開）'};
 const states={draft:'承認待ち',running:'実行中',held:'保留',completed:'完了',waiting:'未開始',reserved:'準備中',sending:'送信中',verified:'応答取得済み',collected:'応答取得後に停止',rejected:'送信前に停止',unknown:'結果未確定'};
@@ -709,7 +711,7 @@ function RunDetail({run,onChanged,busy,connections,headingRef,startBlock,refresh
       {view==='consult'&&<>{changeIndex>=0&&<p><button type="button" onClick={()=>{showChanges.current=true;setViewOverride('detail');}}>変更したファイルを見る</button></p>}<RunConsultation run={run} awaitingStatus={awaitingStatus}/></>}
     </div>}
     <div id={`${tabBase}-detail-panel`} role={draft?undefined:'tabpanel'} aria-labelledby={draft?undefined:`${tabBase}-detail`} hidden={view!=='detail'}>
-    {view==='detail'&&<><ExecutionSummary run={run}/>{draft&&<section className="notice" aria-label="承認の状態"><p role="status"><strong>{!hasStagePermissions?'以前の形式で作られた依頼です。本文をコピーして、工程ごとの権限を確認してください。':expired?(validDue?'承認の受付期限が切れました。':'承認の受付期限を確認できません。'):block?block.text:'次の承認で、表示した送信先による実行を開始します。'}</strong></p>{hasStagePermissions&&!expired&&block?.act&&<p><button type="button" onClick={()=>void block.act()}>{block.label}</button></p>}{validDue&&<p>受付期限：{new Date(run.due).toLocaleString('ja-JP')}</p>}</section>}<p><strong>{awaitingStatus?'承認済み・実行状況を確認中':states[run.state]??run.state}</strong> ／ {classifications[run.classification]} ／ 作成：{Number.isSafeInteger(run.createdAt)?new Date(run.createdAt).toLocaleString('ja-JP'):'時刻未記録'}</p>{run.reason&&<p role="status" className="notice">{visibleRunReason(run)}</p>}{normalPermissionValid&&<section className="notice"><h3>通常プロジェクトの実行</h3><p>LORDが作成した専用作業領域を使います。各工程の送信先、共有内容、操作権限は下の一覧のとおりです。この実行も承認後に開始します。</p></section>}{run.qualification&&<section className="notice"><h3>1件限定の権限テスト</h3><p>計画と実装指示は本文のみ。実装は <code>{run.qualification.file}</code> の新規作成1回、レビューは作成内容の読み取り1回に制限されます。CLI呼び出しの上限は合計6回です。</p>{draft&&<p>{run.qualificationEligible?'管理者の期限付き許可があります。承認するとこの1件で消費します。':'開始には管理PCでこの依頼専用の許可が必要です。'}</p>}</section>}<h3>依頼本文</h3><pre>{run.task}</pre>
+    {view==='detail'&&<><ExecutionSummary run={run}/>{draft&&<section className="notice" aria-label="承認の状態"><p role="status"><strong>{!hasStagePermissions?'以前の形式で作られた依頼です。本文をコピーして、工程ごとの権限を確認してください。':expired?(validDue?'承認の受付期限が切れました。':'承認の受付期限を確認できません。'):block?block.text:'次の承認で、表示した送信先による実行を開始します。'}</strong></p>{hasStagePermissions&&!expired&&block?.act&&<p><button type="button" onClick={()=>void block.act()}>{block.label}</button></p>}{validDue&&<p>受付期限：{new Date(run.due).toLocaleString('ja-JP')} <ExpiryCountdown due={run.due}/></p>}</section>}<p><strong>{awaitingStatus?'承認済み・実行状況を確認中':states[run.state]??run.state}</strong> ／ {classifications[run.classification]} ／ 作成：{Number.isSafeInteger(run.createdAt)?new Date(run.createdAt).toLocaleString('ja-JP'):'時刻未記録'}</p>{run.reason&&<p role="status" className="notice">{visibleRunReason(run)}</p>}{normalPermissionValid&&<section className="notice"><h3>通常プロジェクトの実行</h3><p>LORDが作成した専用作業領域を使います。各工程の送信先、共有内容、操作権限は下の一覧のとおりです。この実行も承認後に開始します。</p></section>}{run.qualification&&<section className="notice"><h3>1件限定の権限テスト</h3><p>計画と実装指示は本文のみ。実装は <code>{run.qualification.file}</code> の新規作成1回、レビューは作成内容の読み取り1回に制限されます。CLI呼び出しの上限は合計6回です。</p>{draft&&<p>{run.qualificationEligible?'管理者の期限付き許可があります。承認するとこの1件で消費します。':'開始には管理PCでこの依頼専用の許可が必要です。'}</p>}</section>}<h3>依頼本文</h3><pre>{run.task}</pre>
     <details><summary>実行ID</summary><code>{run.id}</code></details>
     <h3>{draft?'送信先と共有する内容':'工程の結果'}</h3><ol className="run-stages">{array(run.stages).map((stage,index)=><li key={index}><strong>{stageTitle(run,stage)}</strong>：{stage.label}（{stage.destination}／{stage.kind}／{stage.billing}）<p className="muted">モデル：{stage.model??'接続先の既定'}{!draft&&` ／ 状態：${stageStateText(stage)}`}</p><StagePermission stage={stage} stages={run.stages} index={index} run={run}/>{typeof stage.output==='string'&&<details open={run.state==='completed'}><summary>出力を表示</summary><pre>{stage.output}</pre></details>}</li>)}</ol>
     {run.folder&&!run.qualification&&<section className="notice"><h3>対象フォルダ</h3><p><code>{run.folder.root}/{run.folder.path}</code></p><p>{run.folderAccess==='read'?'今回の上限：各工程で読み取りまで。':'工程ごとの書き込み許可は、下の各担当の「フォルダ操作」で確認してください。'}</p></section>}
@@ -945,7 +947,11 @@ function ProjectRuns({project,goalLimits,targetRunId,system,session,connections,
 export function ProjectOrchestration({targetProjectId,targetRunId,session,refresh,explicitRefresh=0,busy,system,refreshStatus}){
   const modelsRef=useRef(null),permissionRef=useRef(null);
   const [data,setData]=useState(null),[error,setError]=useState(null),[projectId,selectProject]=useState(()=>session.projectId),[generation,setGeneration]=useState(0);
-  const setProjectId=id=>{session.projectId=id==='new'?null:id;selectProject(id);};
+  const preferences=useProjectOrder(),[projectQuery,setProjectQuery]=useState('');
+  const setProjectId=id=>{
+    if(id&&id!=='new')preferences.update(id,'open');
+    session.projectId=id==='new'?null:id;selectProject(id);
+  };
   const reload=()=>setGeneration(current=>current+1);
   const [catalogPending,setCatalogPending]=useState(false);
   const explicit=explicitRefresh+generation;
@@ -978,9 +984,9 @@ export function ProjectOrchestration({targetProjectId,targetRunId,session,refres
     {selected?<>{!targetRunId&&<button onClick={()=>setProjectId(null)}>‹ プロジェクト一覧へ</button>}{targetRunId?<>{settings}{legacyProjectRuns}</>:<ProjectWorkspace key={selected.id} project={selected} settings={settings} legacy={legacyProjectRuns} onRefresh={reload}/>}</>:
       creating?<>{data.projects.length>0&&<button onClick={()=>setProjectId(null)}>‹ プロジェクト一覧へ</button>}
         <ProjectForm key="registration" connections={data.connections} busy={busy} onPolicyChange={updatePolicy} normalPermissionsReady={data.normalPermissionsReady} onReconcile={()=>{selectProject(null);reload();}} onCreated={project=>{
-          setData(prev=>({...prev,projects:[project,...prev.projects.filter(p=>p.id!==project.id)]}));setProjectId(project.id);reload();
+          setData(prev=>({...prev,projects:[project,...prev.projects.filter(p=>p.id!==project.id)]}));setProjectQuery('');setProjectId(project.id);reload();
         }}/></>:
-      <section className="panel"><h2>登録済みプロジェクト</h2><button className="primary" onClick={()=>setProjectId('new')}>新しいプロジェクト</button><ul>{data.projects.map(p=><li key={p.id}><button onClick={()=>setProjectId(p.id)}>{p.name}</button> <small>{classifications[p.classification]}</small></li>)}</ul></section>}
+      <ProjectDirectory projects={data.projects} classificationLabels={classifications} preferences={preferences} query={projectQuery} setQuery={setProjectQuery} open={setProjectId}/>}
     <details id="connection-settings" className="panel project-settings"><summary>接続先の設定と送信許可</summary><ConnectionSettings connections={data.connections} busy={busy||catalogPending||!!error} onSaved={updatePolicy}/><div id="connection-settings-return"/></details>
   </div>;
 }

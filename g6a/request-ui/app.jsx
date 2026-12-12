@@ -9,6 +9,7 @@ import {Boundary} from '../boundary';
 import {api,query,checked,requestId,recordId,approvalDiff,frozenPayload,readyBinding,types,isTransientReadFailure,watchTransientReadRecovery,sourceRequestReference,matchesSourceRequest,validSavedSpecificationChoice} from './client.mjs';
 import {fundingLabels,includedOnly} from '../../g4b/codex-funding.mjs';
 import {WorkspaceRequest} from './workspace-request.jsx';
+import {ConversationHistory} from './conversation-history.jsx';
 import {requestStep,retainedSelectionChange} from './workspace-steps.mjs';
 import {RetainedCaseEditor,RetainedExamplesSummary,retainedExamples} from './retained-case-editor.jsx';
 import {ProjectRunList} from './project-run-list.jsx';
@@ -727,7 +728,11 @@ function Detail({d,tab,planId,dialogRows,dialogLoadError,cap,store,act,open,navi
     {tab===0&&<>{!composer?(planId?<p role="status">{!dialogLoadError&&(!Array.isArray(dialogRows)||cap===null)?'選択した計画の会話を確認しています…':'選択した計画に対応する会話を確認できません。'} <a href={viewHref(d.id,0)}>この依頼の相談を開く</a></p>:<p>この依頼に公開された会話はありません。</p>):<>
       {d.conversations.length>1&&<label>会話を選択<select value={id} onChange={e=>{select(e.target.value);if(planId&&e.target.value!==planDialog)navigate(d.id,0);}}>{d.conversations.map(x=><option key={x.id} value={x.id}>会話 {x.id.slice(-8)}</option>)}</select></label>}
       {heldHere&&<div className="notice" role="status"><p><strong>保留になった作業について、この会話で相談できます</strong></p><p>{heldSpec.data?.hold?.reason??'前回の記録を確認しています。'} {heldSpec.data?.hold?.external==='not-sent'?'作業依頼は送信されていません。':'作業結果は確認できていません。'} 元の試行は再送しません。</p>{heldSpec.data?.hold?.stage&&<p>最後の工程：{heldSpec.data.hold.stage}。{heldSpec.data.hold.testFailure}</p>}{heldSpec.data?<p>前回の仕様（第{heldSpec.data.revision}版）は、次の相談を送るときに一緒に送ります。仕様の再添付は不要です。</p>:heldSpec.error?<p>前回の仕様を取得できませんでした。<button onClick={reload}>再取得</button></p>:null}</div>}
-      <div className="conversation">{composer.turns.map((t,i)=><div key={i}><p className="bubble you"><small>あなた</small>{t.input??'本文を提供できません'}</p><p className="bubble"><small>LORD</small>{(workspaceDraftReady&&i===composer.turns.length-1?t.reply?.replace(/\nLORD：仕様は未採用です。要求・判定例・期待値を確認してください。$/,''):t.reply)??'応答を提供できません'}</p></div>)}</div>
+      <ConversationHistory key={id} turns={composer.turns} input={messageInput} draft={text}
+        onAppend={editing&&!sending&&!confirm&&!draftResult&&!store.busy&&(canSend||blocked||heldHere)&&!releasedForOtherRequests&&!info?.workspaceDraftLocked
+          ?value=>{if(store.draftStore.isEditor(id))void store.setDraft(id,value);}:null}>
+        {(t,i)=><><p className="bubble you"><small>あなた</small>{t.input??'本文を提供できません'}</p><p className="bubble"><small>LORD</small>{(workspaceDraftReady&&i===composer.turns.length-1?t.reply?.replace(/\nLORD：仕様は未採用です。要求・判定例・期待値を確認してください。$/,''):t.reply)??'応答を提供できません'}</p></>}
+      </ConversationHistory>
       {hasSpecification&&!confirm&&!nextStep&&<div className="notice" aria-label="次の操作">
         <p><strong>仕様案を確認できます</strong></p>
         <p>今までの会話をもとにした仕様案です。確認するだけでは、承認も作業の実行もされません。</p>

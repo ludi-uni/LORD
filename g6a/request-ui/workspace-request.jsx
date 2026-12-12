@@ -2,6 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {fundingLabels} from '../../g4b/codex-funding.mjs';
 import {api} from './client.mjs';
 import {planStep} from './workspace-steps.mjs';
+import {ExpiryCountdown} from './expiry-countdown.jsx';
 
 const stages={'workspace-interrupted':'LORD の終了により中断（再送なし）','workspace-local-stop':'この PC 上の処理の停止を確認','workspace-writer':'実装','workspace-planner':'計画の具体化','workspace-test':'テスト','workspace-review':'実装後の独立レビュー','workspace-repair':'指摘に基づく修正','workspace-verification':'独立検収','workspace-verification-result':'独立検収に合格','workspace-held':'保留','workspace-local-slot-release':'ローカル終了を確認。元試行は再送しません。'};
 // Four user-facing situations: needs you / working / stopped-unknown / delivered.
@@ -155,7 +156,7 @@ export function WorkspaceRequest({id,dialogId,selectedPlanDialog,tab,revision,ed
         <div><dt>どのAIに何を送るか</dt><dd>{preview?<p>外部には送信しません（独立Preview）。</p>:<p>送信先：{destination}。目的・許可したソース、差分、テスト結果を送信します。</p>}{plan.localInstructions&&<p>承認済みのローカルSkills・指示を使用します。</p>}<p className="muted">承認した送信先を無断で変えたり、別のAIへ切り替えたりはしません。自動公開・push・元リポジトリへの反映はしません。</p></dd></div>
         <div><dt>追加費用</dt><dd><p>{fundingLabels[plan.fundingMode]??'利用枠のみ'}・追加購入なし（最大{plan.maxStarts}回の起動まで）</p>{plan.continueAfterUnknown&&<p className="muted">結果不明時は、ローカル終了と領域確認後に別依頼のみ許可します（元試行は保留・再送なし）。</p>}</dd></div>
       </dl>
-      {state==='draft'&&<p ref={deadlineLabel} tabIndex={-1} className="muted">承認の受付期限：{dueValid?new Date(plan.due).toLocaleString('ja-JP'):'期限を確認できません'}{dueValid&&expired?'（期限切れ）':''}</p>}
+      {state==='draft'&&<p ref={deadlineLabel} tabIndex={-1} className="muted">承認の受付期限：{dueValid?new Date(plan.due).toLocaleString('ja-JP'):'期限を確認できません'}{dueValid&&<ExpiryCountdown due={plan.due}/>}</p>}
       {state==='draft'?<>
         {notConnected&&<p className="notice" role="status">実装用AIとの接続をこの画面では確認できていません。承認しても開始できない場合があります（その場合は何も送信されません）。<a href="#home">接続の状態を見る</a></p>}
         {expired&&(!consult||preview||canCreate!==true)&&<p className="notice">現在の計画は承認できません。<a href={`#request=${id}&tab=1`}>元の仕様を確認</a>し、新しい相談を作成できるときに計画を作り直してください。</p>}

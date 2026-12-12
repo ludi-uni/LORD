@@ -1,5 +1,7 @@
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {api} from './client.mjs';
+import {ConversationHistory} from './conversation-history.jsx';
+import {matchesFilter} from './desk-navigation.mjs';
 import {goalSources,reconcileSessionDraft,updateSessionDraft} from './project-inputs.mjs';
 import {fundingLabels} from '../../g4b/codex-funding.mjs';
 
@@ -64,6 +66,8 @@ function Consultation({project,data,selected,onSelect,reload,active}){
   }
   const [createKey,setCreateKey]=useState(()=>crypto.randomUUID());
   const current=session?.id===selected?session:null;
+  const [sessionQuery,setSessionQuery]=useState('');
+  const filtered=data.sessions.filter(row=>matchesFilter(sessionQuery,row.title,row.id));
   function clearPreview(){setPreview(null);setConfirmed(false);}
   useEffect(()=>{
     const abort=new AbortController();
@@ -135,13 +139,14 @@ function Consultation({project,data,selected,onSelect,reload,active}){
       <div className="project-workspace-inline-actions">
         <label>相談の名前（任意）<input value={title} aria-invalid={titleTooLong} onChange={event=>{setTitle(event.target.value);setCreateKey(crypto.randomUUID());}} disabled={busy}/></label>
         <button className="primary" disabled={busy||titleTooLong} onClick={()=>action('sessions',{title:title.trim()||'新しい相談',key:createKey},value=>{
-          setTitle('');setCreateKey(crypto.randomUUID());onSelect(value.id);
+          setTitle('');setSessionQuery('');setCreateKey(crypto.randomUUID());onSelect(value.id);
         })}>相談を始める</button>
       </div>
       {titleTooLong&&<p role="alert">相談の名前を160バイト以内に短くしてください。</p>}
       {data.consultation.reason&&<p className="muted">{data.consultation.reason}</p>}
       <ErrorNote error={error}/>
-      <Rows items={data.sessions} empty="相談はまだありません。" render={item=>
+      {data.sessions.length>1&&<label>相談を検索<input type="search" placeholder="相談名・ID" value={sessionQuery} onChange={event=>setSessionQuery(event.target.value)}/></label>}
+      <Rows items={filtered} empty={sessionQuery?'一致する相談がありません。':'相談はまだありません。'} render={item=>
         <button className="project-workspace-row-button" aria-pressed={selected===item.id} disabled={busy} onClick={()=>onSelect(item.id)}>
           <strong>{item.title}</strong><small>{drafts.get(item.id)?.uncertain?'送信記録を確認 · ':drafts.get(item.id)?.message?.trim()?'下書きあり · ':''}{item.id.slice(0,8)}</small>
         </button>}/>
@@ -153,12 +158,15 @@ function Consultation({project,data,selected,onSelect,reload,active}){
         </>}/></details>}
     </Section>
     {current&&<Section title={info?.title??'会話'}>
-      <div className="project-workspace-transcript"><ol className="messages">{current.turns.map(turn=><li key={turn.seq}>
+      <ConversationHistory key={current.id} turns={current.turns} project input={input} draft={message}
+        onAppend={!busy&&!uncertain?value=>{clearPreview();updateDraft({message:value});}:null}>
+        {turn=><>
         <div className="bubble you">{turn.input}</div><div className="bubble">{turn.reply}</div>
         {turn.verified&&<button disabled={busy} onClick={()=>action('decisions',{dialogId:current.id,turn:turn.seq})}>
           AI の返答を判断候補にする
         </button>}
-      </li>)}</ol></div>
+        </>}
+      </ConversationHistory>
       <label>相談内容<textarea ref={input} value={message} disabled={busy} aria-describedby="project-message-hint" aria-invalid={bytes>2200} onChange={event=>{updateDraft({message:event.target.value});clearPreview();}}/></label>
       <p className="muted" id="project-message-hint">{bytes} / 2200 バイト（UTF-8、前後の空白を除く） · 公開できる内容だけを入力してください。下書きはこのプロジェクトを開いている間だけ保持されます。</p>
       {bytes>2200&&<p className="notice" role="alert">本文が上限を超えています。送信前に短くしてください。</p>}
