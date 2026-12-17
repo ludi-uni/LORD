@@ -35,3 +35,34 @@ export function watchRunDeadline(due,expire,{now=Date.now,set=setTimeout,clear=c
   check();
   return ()=>clear(timer);
 }
+
+// Guidance never starts a new attempt or releases the held one. Unknown
+// responses outrank any other signal, including an older spend diagnosis.
+const holdSteps=new Map([
+  ['save-unconfirmed',['保存未確認','再送せず、接続先の応答と保存記録を照合してください。']],
+  ['result-unconfirmed',['結果未確認','再送せず、処理の停止状況と接続先の実行記録を確認してください。']],
+  ['revoked',['承認取消','承認は取り消されています。最後の操作記録と変更ファイルを確認してください。']],
+  ['quota',['利用枠の上限','利用枠の回復時期と承認済みの費用条件を確認してください。']],
+  ['funding',['費用条件未確認','接続先の利用資格と利用枠を確認してください。']],
+  ['approval-changed',['承認内容の変更','承認した内容と現在の設定の違いを確認してください。']],
+  ['context-limit',['入力の上限','操作記録を確認し、読み込むファイルの範囲を絞ってください。']],
+  ['turn-limit',['工程の回数上限','完了した操作と、レビューに必要な残りの回数を確認してください。']],
+  ['reply-rejected',['返答の不備','実行詳細で、返答の形式と不足した証拠を確認してください。']],
+  ['inspection-unconfirmed',['検査未確認','再送せず、検査環境の停止状況と検査記録を確認してください。']],
+  ['inspection-failed',['検査の未達','不合格の項目と変更箇所を照合してください。']],
+  ['owner',['判断待ち','担当者の確認事項を読み、依頼の範囲と判断を整理してください。']],
+  ['owner-decision-needed',['確認不能な条件','確認できなかった条件と、不足している証拠を確認してください。']],
+  ['same-cause-three-times',['同じ原因で停止','繰り返し未達になった条件と直近の変更を見比べてください。']],
+  ['call-limit',['呼び出し上限','呼び出し回数と未達の条件を確認してください。']],
+  ['iteration-limit',['周回上限','最後のレビューと未達の条件を確認してください。']],
+  ['unclassified',['原因未確認','再送せず、実行詳細の最後の工程と操作記録を確認してください。']]
+]);
+const holdRoles=new Map([['planner','計画'],['instructor','実装指示'],['worker','実装'],['reviewer','レビュー']]);
+export function holdGuidance(run){
+  if(run?.state!=='held'||!run.hold)return null;
+  const {role,code}=run.hold;
+  const unknown=run.stages?.some(stage=>stage.state==='unknown')||run.spending?.unresolved>0;
+  const key=unknown&&code!=='save-unconfirmed'?'result-unconfirmed':code;
+  const [label,next]=holdSteps.get(key)??holdSteps.get('unclassified');
+  return {label:holdRoles.has(role)?holdRoles.get(role)+' · '+label:label,next};
+}

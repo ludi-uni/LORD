@@ -124,12 +124,17 @@ export function goalPlanPrompt({task,grantedOperations}){
 // operations that can never produce that evidence.  Keep the corrective reply
 // bounded and text-only: it has the same frozen permissions and call budget,
 // and it cannot dispatch a downstream stage or perform a workspace action.
-export function goalPlanCorrectionPrompt({task,grantedOperations,error,previousReply}){
+export const registeredCheckTiming='実装後にLORDが独立検査を実行し、結果と差分をレビュー担当に渡します。計画時は実行結果を求めず、各条件に対応するファイルの read を計画してください。';
+export const registeredReviewFields='verified の各行は id、status、evidence と任意の説明 finding のみ。cause は unmet・unverifiable 専用です。所有者判断が不要なら ownerDecision は省略、または {"needed":false} のみで reason は付けません。';
+
+export function goalPlanCorrectionPrompt({task,grantedOperations,error,previousReply,registered}){
   const operations=normalizedOperations(grantedOperations,{empty:true});
   if(!(error instanceof GoalLoopError)||error.code!=='invalid-criteria')fail('invalid-state','計画の訂正理由を確認してください。');
   if(typeof previousReply!=='string'||!previousReply.trim()||bytes(previousReply)>65536)fail('invalid-state','訂正対象の計画を確認してください。');
   return ['先ほどのゴール計画は実装を始める前に検証で差し戻されました。',
     '訂正対象: '+error.message,
+    ...(registered?[registeredCheckTiming,'シェル・ファイル操作は禁止です。承認済みの全条件を同じIDと説明で記載し、各条件は read で確認します。',
+      JSON.stringify({paths:registered.paths,checks:registered.checks})]:[]),
     'この訂正ではファイル操作や外部ツールを使わず、次の許可済み操作の範囲で計画JSONだけを1件返してください: '+operations.join(', ')+'.',
     '元の到達目標、各条件のID・達成内容・独立確認の要件を保持し、条件を削除したり実装報告だけに置き換えたりしないでください。条件ごとに、evidence と requiredOperations が両立するよう訂正してください。worker-output は実装担当の本文だけを根拠にする条件に使えます。ファイル操作の結果を独立レビューで確認する条件は read、list、または cleanup を使ってください。',
     '形式: {"action":"goal-plan","criteria":[{"id":"c1","description":"確認できる完了条件","evidence":"read","requiredOperations":["read"]}],"capabilities":["read"],"ownerDecision":{"needed":false}}',
@@ -191,15 +196,17 @@ export function goalReviewPrompt({criteria,observedReads=[],observedLists=[],obs
 // A reviewer correction can only use the same frozen criteria and the
 // observations it records through the normal read-only workspace interface.
 // Project-orchestration limits this to one corrective reviewer phase.
-export function goalReviewCorrectionPrompt({criteria,error,previousReply,observations=[]}={}){
+export function goalReviewCorrectionPrompt({criteria,error,previousReply,observations=[],registered}={}){
   if(!Array.isArray(criteria)||!criteria.length)fail('invalid-state','訂正対象の完了条件を確認してください。');
   if(!(error instanceof GoalLoopError)||!['invalid-json','invalid-review','missing-evidence','missing-cause','invalid-evidence'].includes(error.code))fail('invalid-state','レビューの訂正理由を確認してください。');
   if(typeof previousReply!=='string'||!previousReply.trim()||bytes(previousReply)>65536)fail('invalid-state','訂正対象のレビューを確認してください。');
   return ['先ほどの独立レビューは保存済みの観測記録との照合で差し戻されました。',
     '訂正対象: '+error.message,
-    'この訂正は独立レビューだけです。前工程やファイル変更を再実行せず、必要ならLORD経由で読み取り・一覧・整理状況の確認だけを行ってください。',
+    ...(registered?[registeredReviewFields]:[]),
+    registered?'この訂正は独立レビューだけです。シェル・一覧・書き込みは禁止です。必要ならLORD経由で次のファイルだけを読み取れます。'+JSON.stringify(registered.paths):
+      'この訂正は独立レビューだけです。前工程やファイル変更を再実行せず、必要ならLORD経由で読み取り・一覧・整理状況の確認だけを行ってください。',
     '完了条件のID、達成内容、判定を変えず、各 verified に対応する今回の観測記録を evidence として指定してください。記録が足りない条件は unmet または unverifiable とし、cause を記載してください。',
-    '形式: {"action":"goal-review","criteria":[{"id":"c1","status":"verified","evidence":[{"kind":"read","path":"README.md","observed":true}]}]}',
+    '形式: '+JSON.stringify({action:'goal-review',criteria:[{id:registered?criteria[0].id:'c1',status:'verified',evidence:[{kind:'read',path:registered?.paths[0]??'README.md',observed:true}]}]}),
     '完了条件: '+JSON.stringify(criteria.map(({id,description,evidence})=>({id,description,evidence}))),
     'すでにLORDが記録した証拠: '+JSON.stringify(observations),
     '差し戻したレビュー: '+previousReply.trim()].join('\n');
@@ -221,7 +228,9 @@ export function parseGoalReview(text,{criteria,observedReads=[],observedLists=[]
     if(finding!==undefined&&(typeof finding!=='string'||!finding.trim()||bytes(finding)>4000))fail('invalid-review',`条件 ${row.id} の説明欄を確認してください。`);
     if(row.status==='verified'){
       const keys=Object.keys(row).sort().join(',');
-      if(!['evidence,id,status','evidence,finding,id,status'].includes(keys)||!evidence.length)fail('missing-evidence','達成には読み取り証拠が必要です。');
+      if(!evidence.length)fail('missing-evidence','達成には読み取り証拠が必要です。');
+      if(!['evidence,id,status','evidence,finding,id,status'].includes(keys))
+        fail('invalid-review',`条件 ${row.id} の verified に指定できるのは id、status、evidence と任意の説明 finding だけです。`);
     }else{
       const keys=Object.keys(row).sort().join(',');
       if(!['cause,evidence,id,status','cause,id,status','cause,evidence,finding,id,status','cause,finding,id,status'].includes(keys)||typeof row.cause!=='string'||!row.cause.trim()||bytes(row.cause)>600)fail('missing-cause','未達または確認不能の原因を記録してください。');
@@ -254,7 +263,7 @@ export function parseGoalReview(text,{criteria,observedReads=[],observedLists=[]
   }
   if(value.ownerDecision!==undefined){
     const owner=value.ownerDecision;
-    if(!object(owner)||typeof owner.needed!=='boolean'||owner.needed&&(!exact(owner,['needed','reason'])||typeof owner.reason!=='string'||!owner.reason.trim())||!owner.needed&&!exact(owner,['needed']))fail('invalid-review','所有者への確認事項が不正です。');
+    if(!object(owner)||typeof owner.needed!=='boolean'||owner.needed&&(!exact(owner,['needed','reason'])||typeof owner.reason!=='string'||!owner.reason.trim())||!owner.needed&&!exact(owner,['needed']))fail('invalid-review','ownerDecision の reason は needed が true の場合だけ必須です。false の場合は needed のみを指定してください。');
     if(owner.needed)return {criteria:result,ownerDecision:{needed:true,reason:owner.reason.trim()}};
   }
   return {criteria:result};

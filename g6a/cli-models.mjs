@@ -63,12 +63,12 @@ export function parseCliModels(id,output){
   return modelRows(rows);
 }
 
-function listProcess(binary,args,{cwd,env,signal},input='',codex=false){
+function listProcess(binary,args,{cwd,env,signal},input='',codex=false,rpcCalls=null){
   return new Promise((resolve,reject)=>{
     signal.throwIfAborted();
     const child=spawn(binary,args,{cwd,env,windowsHide:true,shell:false,stdio:['pipe','pipe','pipe']});
     let size=0,buffer='',diagnostic='',failure=null,finished=false;
-    const rows=[],cursors=new Set();
+    const rows=[],cursors=new Set(),rpcResults=[];
     let expected=1;
     const stop=reason=>{failure??=reason;child.kill();};
     const abort=()=>stop('timeout');
@@ -77,11 +77,17 @@ function listProcess(binary,args,{cwd,env,signal},input='',codex=false){
     function page(cursor){
       write({id:++expected,method:'model/list',params:{limit:256,includeHidden:false,...(cursor?{cursor}:{})}});
     }
+    function nextRpc(){
+      const request=rpcCalls[rpcResults.length];
+      if(!request){finished=true;child.stdin.end();return;}
+      write({id:++expected,method:request.method,params:request.params});
+    }
     function receive(line){
       const packet=json(line);
       if(packet.id==null)return;
       if(packet.method||packet.id!==expected||packet.error||!packet.result||finished)invalid();
-      if(expected===1){write({method:'initialized'});page();return;}
+      if(expected===1){write({method:'initialized'});if(rpcCalls)nextRpc();else page();return;}
+      if(rpcCalls){rpcResults.push(packet.result);nextRpc();return;}
       const {data,nextCursor}=packet.result;
       if(!Array.isArray(data))invalid();
       for(const m of data)if(m.hidden!==true)rows.push({id:m.model??m.id,label:m.displayName});
@@ -109,11 +115,50 @@ function listProcess(binary,args,{cwd,env,signal},input='',codex=false){
     child.on('close',code=>{
       signal.removeEventListener('abort',abort);
       if(failure||code!==0||codex&&!finished){reject(Error(failure??'failed'));return;}
-      resolve(codex?rows:buffer.trim()||diagnostic.trim());
+      resolve(codex?(rpcCalls?rpcResults:rows):buffer.trim()||diagnostic.trim());
     });
     if(codex)write({id:1,method:'initialize',params:{clientInfo:{name:'lord-models',version:'1'}}});
     else child.stdin.end(input);
   });
+}
+
+const unknownFunding=()=>({state:'unknown',eligible:null,additionalSpend:null,credits:null});
+function validModel(value){return typeof value==='string'&&value.length<=120&&modelId.test(value);}
+export function fundingMetadata(account,limits){
+  if(account?.account?.type!=='chatgpt')return unknownFunding();
+  const value=limits?.rateLimitsByLimitId?.codex??limits?.rateLimits;
+  const windows=[value?.primary,value?.secondary].filter(window=>window!=null);
+  if(!windows.length||!windows.every(window=>Number.isFinite(window?.usedPercent)&&window.usedPercent>=0&&window.usedPercent<=100&&
+    Number.isSafeInteger(window.windowDurationMins)&&window.windowDurationMins>0))return unknownFunding();
+  const credits=value?.credits;
+  if(typeof credits?.hasCredits!=='boolean'||typeof credits?.unlimited!=='boolean')return {state:'unknown',eligible:true,additionalSpend:null,credits:null};
+  if(credits.hasCredits||credits.unlimited)return {state:'unknown',eligible:true,additionalSpend:null,credits:true};
+  return {state:windows.some(window=>window.usedPercent>=100)?'exhausted':'available',eligible:true,additionalSpend:false,credits:false};
+}
+
+export async function readFundingMetadata(binary,args,options){
+  const [account,limits]=await listProcess(binary,args,options,'',true,[
+    {method:'account/read',params:{refreshToken:false}},{method:'account/rateLimits/read',params:{}}]);
+  return fundingMetadata(account,limits);
+}
+
+// A fresh account metadata read for the included-only gate. It never starts a
+// turn, refreshes credentials, changes settings, or exposes provider replies.
+export async function checkCodexFunding({signal,model,mode}={}){
+  if(mode!=='included-only'||!validModel(model))return unknownFunding();
+  try{
+    return await withCatalogProfile('codex',async({binary,env})=>{
+      const cwd=await mkdtemp(path.join(tmpdir(),'lord-funding-'));
+      const timeout=AbortSignal.timeout(15000),combined=signal?AbortSignal.any([signal,timeout]):timeout;
+      try{
+        const flags=[...restrictions],index=flags.indexOf('cli_auth_credentials_store="keyring"');
+        if(index<1||flags[index-1]!=='-c')return unknownFunding();
+        flags.splice(index-1,2);
+        return await readFundingMetadata(binary,[...flags,'app-server','--stdio'],
+          {cwd,env:{...env,NO_COLOR:'1',DISABLE_AUTOUPDATER:'1'},signal:combined});
+      }finally{await rm(cwd,{recursive:true,force:true,maxRetries:2}).catch(()=>{});}
+    });
+  }catch{return unknownFunding();}
 }
 
 export async function discoverModels(id){

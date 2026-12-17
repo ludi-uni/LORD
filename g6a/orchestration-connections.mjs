@@ -1,7 +1,7 @@
 import {isAbsolute} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {cliCatalog,cliModels,cliAvailable,invokeCli} from './orchestration-cli.mjs';
-import {discoverModels} from './cli-models.mjs';
+import {cliCatalog,cliModels,cliAvailable,invokeCli,cliProfile} from './orchestration-cli.mjs';
+import {discoverModels,checkCodexFunding} from './cli-models.mjs';
 import {attachModelCatalog} from './model-catalog.mjs';
 
 const maxBytes=128*1024;
@@ -13,7 +13,7 @@ function endpoint(value){
   if(url.username||url.password||url.search||url.hash||!(url.protocol==='https:'||local&&url.protocol==='http:'))throw Error('接続先URLを確認してください。');
   return url.href;
 }
-async function chatCompletion(c,prompt,{signal}){
+async function chatCompletion(c,prompt,{signal,onUsage}){
   const key=c.keyEnv&&process.env[c.keyEnv];
   if(c.keyEnv&&!key)throw Error('APIの認証設定を確認してください。');
   const response=await fetch(c.url,{method:'POST',redirect:'error',signal,
@@ -24,8 +24,10 @@ async function chatCompletion(c,prompt,{signal}){
   for await(const chunk of response.body){
     size+=chunk.length;if(size>maxBytes)throw Error('API応答が上限を超えました。');chunks.push(chunk);
   }
-  const result=JSON.parse(Buffer.concat(chunks).toString('utf8')).choices?.[0];
+  const data=JSON.parse(Buffer.concat(chunks).toString('utf8')),result=data.choices?.[0];
   if(result?.finish_reason!=='stop'||typeof result.message?.content!=='string')throw Error('API応答が完了していません。');
+  onUsage?.({model:data.model,inputTokens:data.usage?.prompt_tokens,outputTokens:data.usage?.completion_tokens,
+    cachedInputTokens:data.usage?.prompt_tokens_details?.cached_tokens});
   return result.message.content;
 }
 
@@ -45,6 +47,15 @@ export function buildConnections(extra=[],cliModelCatalog={},{root,discover=disc
   }]));
   for(const adapter of entries.values()){
     attachModelCatalog(adapter,{root,configured:Object.hasOwn(cliModelCatalog,adapter.id),discover});
+    if(adapter.id==='codex'&&root)adapter.checkFunding=async context=>{
+      const {connectionSetup}=await import('./connection-setup.mjs');
+      const {lease}=connectionSetup({root}).environment;
+      // The subscription probe alone cannot establish the owner's no-overage setting.
+      const confirmed=()=>lease.home===cliProfile('codex')&&lease.fundingMode==='included-only'&&lease.noAdditionalSpend===true;
+      if(!confirmed())return null;
+      const status=await checkCodexFunding(context);
+      return confirmed()?status:null;
+    };
   }
   for(const c of extra){
     if(!c||!connectionId(c.id)||entries.has(c.id)||!['cli','sdk','api'].includes(c.kind)||
@@ -62,25 +73,41 @@ export function buildConnections(extra=[],cliModelCatalog={},{root,discover=disc
       if(typeof c.invoke!=='function'||typeof c.available!=='function')throw Error('CLI/SDKの接続確認と実行アダプターが必要です。');
       Object.assign(entry,{available:()=>c.available(),invoke:(p,ctx)=>c.invoke(p,ctx)});
     }
+    if(c.checkFunding!==undefined){
+      if(typeof c.checkFunding!=='function')throw Error('利用枠の確認方法が不正です。');
+      entry.checkFunding=context=>c.checkFunding(context);
+    }
     entries.set(c.id,entry);
   }
   return entries;
 }
 
-export async function hostConnections(root){
+async function hostRegistration(root){
   const file=process.env.LORD_ORCHESTRATION_REGISTRATION;
-  if(!file)return buildConnections([],{}, {root});
+  if(!file)return {entries:buildConnections([],{}, {root}),acceptances:new Map()};
   if(!isAbsolute(file))throw Error('接続登録のファイルには絶対パスを指定してください。');
-  const {connections=[],cliModelCatalog}=await import(pathToFileURL(file).href);
+  const {connections=[],cliModelCatalog,goalAcceptances=[],capabilityMapRoot}=await import(pathToFileURL(file).href);
   if(!Array.isArray(connections))throw Error('接続登録ファイルに connections がありません。');
-  return buildConnections(connections,cliModelCatalog,{root});
+  if(!Array.isArray(goalAcceptances))throw Error('独立検収の登録を確認してください。');
+  const acceptances=new Map();
+  for(const policy of goalAcceptances){
+    if(typeof policy?.projectId!=='string'||!policy.projectId||acceptances.has(policy.projectId)||
+      !['prepare','begin','validatePlan','verify','reviewData','bindReview','confirm','intact'].every(key=>typeof policy[key]==='function'))
+      throw Error('プロジェクトの検収登録が不正または重複しています。');
+    acceptances.set(policy.projectId,policy);
+  }
+  return {entries:buildConnections(connections,cliModelCatalog,{root}),acceptances,capabilityMapRoot};
 }
+export async function hostConnections(root){return (await hostRegistration(root)).entries;}
 
 // Invalid owner configuration closes the new routes without taking the existing desk offline.
 export async function loadOrchestrationFactory(root){
   const {projectOrchestration,OrchestrationError}=await import('./project-orchestration.mjs');
   try{
-    const entries=await hostConnections(root);return c=>projectOrchestration(c,entries);
+    const {entries,acceptances,capabilityMapRoot}=await hostRegistration(root);
+    const catalog=capabilityMapRoot===undefined?null:
+      (await import('./capability-map.mjs')).loadCapabilityMap(capabilityMapRoot);
+    return c=>projectOrchestration(c,entries,undefined,undefined,undefined,acceptances,catalog);
   }catch{
     console.error('LORD: プロジェクトの接続登録を読み込めません。管理者が設定を確認してください。');
     const unavailable=()=>{throw new OrchestrationError('ホストの接続登録を読み込めません。管理者が設定を確認してください。');};

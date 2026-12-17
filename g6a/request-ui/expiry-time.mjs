@@ -24,3 +24,10 @@ export function nextExpiryUpdateDelay(due,now=Date.now()){
   if(seconds===null||seconds===0)return null;
   return Math.min(1000,Math.max(1,due-now));
 }
+
+export function draftDeadline(state, due, now = Date.now()) {
+  if (state !== 'draft') return null;
+  if (!validExpiryTime(due)) return {label: '期限を確認できません', showCountdown: false};
+  if (due <= now) return {label: '期限切れ', showCountdown: false};
+  return {label: '承認待ち', showCountdown: true};
+}

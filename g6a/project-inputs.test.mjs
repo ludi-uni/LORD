@@ -39,3 +39,24 @@ test('reconciliation clears only a verified matching version, preserving newer e
     assert.deepEqual(reconcileSessionDraft(draft,{...latest,turns:[{...turn,...patch}]}),{uncertain:null});
   }
 });
+
+test('reference budget allows up to 12000 bytes and eight references',async()=>{
+  const {referenceBudget}=await import('./request-ui/project-inputs.mjs');
+  assert.deepEqual(referenceBudget([]),{bytes:2,overLimit:false});
+  assert.deepEqual(referenceBudget([{id:'ref',text:'a'.repeat(11976)}]),{bytes:12000,overLimit:false});
+  assert.deepEqual(referenceBudget([{id:'ref',text:'a'.repeat(11977)}]),{bytes:12001,overLimit:true});
+
+  const refs=Array.from({length:9},(_,id)=>({id}));
+  assert.deepEqual(referenceBudget(refs),{bytes:82,overLimit:true});
+  assert.deepEqual(referenceBudget(refs.slice(0,8)),{bytes:73,overLimit:false});
+});
+
+test('reference budget measures every field as UTF-8 JSON without changing the references',async()=>{
+  const {referenceBudget}=await import('./request-ui/project-inputs.mjs');
+  const ref=Object.freeze({id:'ref',label:'日本😀',note:'"\\\n'});
+  const refs=Object.freeze([ref]);
+  // JSON syntax and ASCII fields use 35 bytes. The label uses 10 and the three escapes use 6.
+  assert.deepEqual(referenceBudget(refs),{bytes:51,overLimit:false});
+  assert.deepEqual(refs,[{id:'ref',label:'日本😀',note:'"\\\n'}]);
+  assert.equal(refs[0],ref);
+});

@@ -11,6 +11,24 @@ export function readProjectRunRoute(params){
 
 export const matchesProjectRun=(record,projectId,runId)=>record?.id===runId&&record?.projectId===projectId;
 
+// Consume the matching navigation only once. Polls must not interrupt reading.
+export function focusPendingProjectRun(pending,runId,heading,panel,win=window){
+  const intent=pending.current;
+  if(!intent||intent.id!==runId||!heading)return;
+  pending.current=null;
+  if(!intent.align||!panel){heading.focus();return;}
+  heading.focus({preventScroll:true});
+  // The workspace tabs wrap on narrower screens and stop sticking on mobile.
+  const tabs=panel.closest('.project-workspace')?.querySelector('.project-workspace-tabs');
+  const sticky=tabs&&win.getComputedStyle(tabs).position==='sticky';
+  // Leave room for the return button's focus ring (5px) and subpixel rounding.
+  const gap=panel.querySelector(':scope > .return-list')?6:0;
+  const previous=panel.style.scrollMarginTop;
+  if(sticky||gap)panel.style.scrollMarginTop=(gap+(sticky?Math.ceil(tabs.getBoundingClientRect().height):0))+'px';
+  try{panel.scrollIntoView({block:'start',behavior:'instant'});}
+  finally{panel.style.scrollMarginTop=previous;}
+}
+
 export function projectRunListOrigin(state,hash){
   const origin=state?.projectRunList;
   if(typeof origin?.href!=='string'||!origin.href.startsWith('#')||(hash!=='#list'&&hash!==origin.href))return null;

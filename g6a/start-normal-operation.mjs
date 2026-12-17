@@ -108,7 +108,7 @@ if(freshDatabase||dbCore.q("SELECT 1 FROM sqlite_schema WHERE name='project_work
     migrateGoalSchema(dbCore.db);
     migrateProjectWorkspace(dbCore.db);
   }
-  core.projectWorkspace=projectWorkspace(dbCore,core.projectConsultation);
+  core.projectWorkspace=projectWorkspace(dbCore,core.projectConsultation,{orchestration:core.projectOrchestration});
   assert.ok(core.projectWorkspace,'プロジェクトの保存形式を確認できません。データフォルダーを確認してください。');
 }
 

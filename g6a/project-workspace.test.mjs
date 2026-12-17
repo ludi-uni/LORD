@@ -208,6 +208,62 @@ test('artifacts, drafts and progress expose only records associated with the sel
   assert.ok(!JSON.stringify(data).includes('digest-q'));
 });
 
+test('project artifacts show only rechecked GOAL deliveries for the selected project',t=>{
+  const f=fixture(t);
+  f.c.db.exec(`INSERT INTO jobs(id,state) VALUES('run-p','completed'),('run-q','completed'),('lost','completed');
+    INSERT INTO orch_runs(id,project,contract,created) VALUES('run-p','p','{}',1),('run-q','q','{}',1),('lost','p','{}',2);
+    INSERT INTO inbox VALUES('run-p','goal-delivery','receipt-p'),('run-q','goal-delivery','receipt-q'),('lost','goal-delivery','bad');`);
+  const viewed=[];
+  const orchestration={view(id){
+    viewed.push(id);
+    return {acceptance:{delivered:id==='run-p',record:{digest:'receipt-p'}}};
+  }};
+  const workspace=projectWorkspace(f.c,f.core.projectConsultation,{orchestration});
+  const data=workspace.overview('p');
+  assert.deepEqual(data.artifacts.map(a=>[a.id,a.digest]),[['run-p','receipt-p']]);
+  assert.equal(viewed.includes('run-q'),false);
+  assert.match(data.artifacts[0].title,/独立検収/);
+  assert.equal(f.core.projectWorkspace.overview('p').artifacts.length,0);
+});
+
+test('visible delivery count includes only eligible selected-project receipts',t=>{
+  const f=fixture(t);
+  f.c.db.exec(`INSERT INTO jobs(id,state) VALUES
+      ('legacy-a','delivered'),('legacy-b','delivered'),('legacy-stale','completed'),('legacy-empty','delivered'),('legacy-q','delivered'),
+      ('run-p','completed'),('run-q','completed'),('lost','completed'),('held','held'),('empty-goal','completed'),('review','held');
+    INSERT INTO orch_runs(id,project,contract,created) VALUES
+      ('legacy-a','p','{}',1),('legacy-b','p','{}',2),('legacy-stale','p','{}',3),('legacy-empty','p','{}',4),('legacy-q','q','{}',5),
+      ('run-p','p','{}',6),('run-q','q','{}',7),('lost','p','{}',8),('held','p','{}',9),('empty-goal','p','{}',10),('review','p','{}',11);
+    INSERT INTO inbox VALUES
+      ('legacy-a','delivery','legacy-a'),('legacy-b','delivery','legacy-b'),('legacy-stale','delivery','stale'),('legacy-empty','delivery','   '),('legacy-q','delivery','foreign'),
+      ('run-p','goal-delivery','receipt-p'),('run-q','goal-delivery','receipt-q'),('lost','goal-delivery','lost'),('held','goal-delivery','held'),('empty-goal','goal-delivery','   ');`);
+  f.c.u("INSERT INTO orch_goal_runs(run,criteria,capabilities,review,state) VALUES('review','[]','[]',?,'held')",
+    JSON.stringify({criteria:[{status:'verified'}]}));
+  const viewed=[];
+  const orchestration={view(id){
+    viewed.push(id);
+    return {acceptance:{delivered:id==='run-p'||id==='empty-goal',record:{digest:id==='run-p'?'receipt-p':'   '}}};
+  }};
+  const workspace=projectWorkspace(f.c,f.core.projectConsultation,{orchestration});
+  const data=workspace.overview('p');
+  assert.equal(data.visibleDeliveryCount,3);
+  assert.deepEqual(data.artifacts.filter(a=>a.deliveryConfirmed).map(a=>a.id),['legacy-a','legacy-b','run-p']);
+  assert.deepEqual(data.artifacts.filter(a=>a.deliveryConfirmed===false).map(a=>a.id),['legacy-empty','legacy-stale','empty-goal']);
+  assert.equal(data.artifacts.find(a=>a.kind==='review').deliveryConfirmed,undefined);
+  assert.ok(data.artifacts.every(a=>a.kind==='review'||typeof a.deliveryConfirmed==='boolean'));
+  assert.deepEqual(data.artifacts.filter(a=>typeof a.deliveryConfirmed==='boolean').map(a=>[a.id,a.digest]),[
+    ['legacy-a','legacy-a'],['legacy-b','legacy-b'],['legacy-empty','   '],['legacy-stale','stale'],['empty-goal','   '],['run-p','receipt-p']]);
+  assert.ok(data.artifacts.some(a=>a.kind==='review'));
+  assert.equal(viewed.includes('run-q'),false);
+  assert.equal(viewed.includes('held'),false);
+  assert.ok(viewed.includes('lost'));
+  const withoutAcceptance=f.core.projectWorkspace.overview('p');
+  assert.equal(withoutAcceptance.visibleDeliveryCount,2);
+  assert.ok(!withoutAcceptance.artifacts.some(a=>a.id==='run-p'));
+  f.c.u("update jobs set state='held' where id in ('legacy-a','legacy-b','run-p')");
+  assert.equal(workspace.overview('p').visibleDeliveryCount,0);
+});
+
 test('workspace migration is additive and idempotent, and schema substitution disables the feature',t=>{
   const f=fixture(t);
   const objects=()=>f.c.db.prepare("SELECT name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY name").all();

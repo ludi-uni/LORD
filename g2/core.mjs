@@ -1,9 +1,36 @@
 import {DatabaseSync} from 'node:sqlite';import fs from 'node:fs';import path from 'node:path';import {fileURLToPath} from 'node:url';import {spawnSync} from 'node:child_process';import {randomUUID} from 'node:crypto';import {spec,packet,inspect,hash} from './policy.mjs';import {verify} from './verifier.mjs';
 const here=path.dirname(fileURLToPath(import.meta.url)), adapter=path.join(here,'adapter.mjs');
+// A rollback-journal reader may block COMMIT after all writes have succeeded.
+// Keep this connection synchronous and exclusively in the caller's transaction.
+// Opt-in only: one immediate retry, then two brief waits. Never rerun fn().
+const commitDelays=[0,5,10];
+const commitWait=new Int32Array(new SharedArrayBuffer(4));
+function commit(db,retryBusyCommit){
+ for(let i=0;;i++){
+  try{return db.exec('COMMIT')}
+  catch(error){
+   if(!retryBusyCommit||i>=commitDelays.length||error.code!=='ERR_SQLITE_ERROR'||
+      error.errcode!==5||db.isTransaction!==true)throw error;
+   if(commitDelays[i])Atomics.wait(commitWait,0,0,commitDelays[i]);
+  }
+ }
+}
 export function dispatch(p,mode,start){ let r=spawnSync(process.execPath,['--permission','--allow-fs-read='+adapter,'--allow-fs-read='+path.join(here,'policy.mjs'),adapter],{cwd:here,env:{},input:JSON.stringify({p,mode,start}),encoding:'utf8',timeout:5000,maxBuffer:4096});if(r.status!==0)throw Error('adapter rejected or unknown');return r.stdout.trim();}
 export class Core{
  constructor(root){this.root=root;fs.mkdirSync(root,{recursive:true});this.db=new DatabaseSync(path.join(root,'state.sqlite'));this.db.exec(`PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,body TEXT,approval TEXT,approvedAt INTEGER,approver TEXT,waitUntil INTEGER,due INTEGER,state TEXT,n INTEGER DEFAULT 0);CREATE TABLE IF NOT EXISTS attempts(a TEXT PRIMARY KEY,j TEXT,p TEXT,state TEXT,raw TEXT,proof TEXT,externalRef TEXT);CREATE TABLE IF NOT EXISTS slot(k INTEGER PRIMARY KEY CHECK(k=1),a TEXT);CREATE TABLE IF NOT EXISTS resourceProof(a TEXT PRIMARY KEY,ended TEXT,settled TEXT,areaEnded TEXT);CREATE TABLE IF NOT EXISTS inbox(j TEXT,kind TEXT,digest TEXT,PRIMARY KEY(j,kind));`)}
- q(s,...v){return this.db.prepare(s).get(...v)} u(s,...v){return this.db.prepare(s).run(...v)} tx(fn){this.db.exec('BEGIN IMMEDIATE');try{let v=fn();this.db.exec('COMMIT');return v}catch(e){this.db.exec('ROLLBACK');throw e}}
+ q(s,...v){return this.db.prepare(s).get(...v)} u(s,...v){return this.db.prepare(s).run(...v)}
+ tx(fn,{retryBusyCommit=false}={}){
+  const db=this.db;
+  db.exec('BEGIN IMMEDIATE');
+  try{
+   const value=fn();
+   commit(db,retryBusyCommit);
+   return value;
+  }catch(error){
+   if(db.isTransaction)db.exec('ROLLBACK');
+   throw error;
+  }
+ }
  create(id){if(!/^[a-z0-9-]{1,48}$/.test(id))throw Error('id');this.u('INSERT INTO jobs(id,body,state) VALUES(?,?,?)',id,JSON.stringify(spec),'draft')}
  approve(id){let b=this.q('SELECT * FROM jobs WHERE id=?',id);if(b?.state!=='draft'||b.body!==JSON.stringify(spec))throw Error('deny');this.u("UPDATE jobs SET approval=?,approvedAt=?,approver='local-cli-operator',due=?,state='ready' WHERE id=?",hash(id+b.body),Date.now(),Date.now()+900000,id)}
  safe(a){return !!this.q("SELECT a FROM resourceProof WHERE a=? AND ended='fixture:child-exited' AND settled='fixture:no-provider' AND areaEnded='fixture:no-execution-area'",a)}

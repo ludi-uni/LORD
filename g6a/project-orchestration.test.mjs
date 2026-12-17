@@ -299,6 +299,29 @@ test('project access defaults persist, compare previous state and follow folder 
   assert.equal(rebound.stageAccessDefaults,undefined);
   assert.throws(()=>service.setAccessDefaults(p.id,save),/フォルダ/);
 });
+test('held previews use evidence, suppress private causes and never trust a free-form stop code',t=>{
+  const {c,service,init}=setup(t,[mock('hold-why',()=>assert.fail('read only'))]);
+  init();
+  const p=project(service,'closed',['hold-why']);
+  const id=service.prepare(p.id,{task:'visible sample'}).id;
+  const page=()=>service.listPage({query:'sample',offset:0}).runs[0];
+  assert.equal(page().hold,undefined);
+  c.u("update jobs set state='held' where id=?",id);
+  c.u("update orch_runs set reason='call-limit' where id=?",id);
+  assert.deepEqual(page().hold,{code:'unclassified'});
+  c.u("insert into attempts(a,j,p,state,proof) values('first',?,'planner','rejected',?)",id,
+    JSON.stringify({goalReplyError:'invalid-json',diagnostic:'private-output'}));
+  c.u("insert into orch_stages(run,role,attempt) values(?,'planner','first')",id);
+  assert.deepEqual(page().hold,{role:'planner',code:'reply-rejected'});
+  assert.doesNotMatch(JSON.stringify(page()),/private-output|invalid-json|call-limit|proof|diagnostic/);
+  c.u("update attempts set state='unknown',proof=? where a='first'",JSON.stringify({dispatches:[{state:'contact'}]}));
+  c.u("insert into attempts(a,j,p,state,proof) values('second',?,'worker','rejected',?)",id,
+    JSON.stringify({spendingStop:{code:'quota-exhausted'}}));
+  c.u("insert into orch_stages(run,role,attempt) values(?,'worker','second')",id);
+  assert.deepEqual(page().hold,{role:'planner',code:'result-unconfirmed'});
+  assert.equal(c.q('select count(*) n from attempts').n,2);
+});
+
 test('request list pages across projects and searches full text without returning private tails',t=>{
   const {service,init}=setup(t,[mock('list-fixture',async()=>assert.fail('listing must not invoke a provider'))]);
   assert.deepEqual(service.listPage({offset:0,query:''}),{total:0,runs:[]});

@@ -1,7 +1,10 @@
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {projectRunHref} from './project-run-route.mjs';
+import {HeldStatus} from './delivery-status.jsx';
 import {pollProjectRuns} from './project-session.mjs';
 import {validRunDeadline,watchRunDeadline} from './orchestration-status.mjs';
+import {draftDeadline} from './expiry-time.mjs';
+import {ExpiryCountdown} from './expiry-countdown.jsx';
 
 const pageSize=5;
 const states={draft:'承認待ち',running:'実行中',completed:'完了',held:'保留'};
@@ -78,10 +81,13 @@ export function ProjectRunList({search='',offset=0,setOffset,refresh,returnHref,
     {missing&&<p ref={fallback} tabIndex={-1} role="status">元の実行は現在の一覧に見つかりません。</p>}
     {!data?<p role="status">読み込み中…</p>:data.error?<p ref={fallback} tabIndex={-1} role="status">プロジェクト実行を取得できませんでした。 <button onClick={()=>{returnFocus.current=!!anchor.current;active.current?.poll.request(false);}}>再取得</button></p>:<>
       {!data.runs.length&&<p>一致するプロジェクト実行はありません。</p>}
-      {data.runs.map(run=><div className="line" key={run.id}>
-        <a onClick={openRun} href={projectRunHref(run.projectId,run.id)}>{run.taskPreview||'実行 '+run.id.slice(-10)}</a>
-        <div className="muted">{run.projectName} ／ <strong>{run.state==='draft'&&validRunDeadline(run.due)&&run.due<=now?'期限切れ':states[run.state]??'状態未記録'}</strong> ／ {new Date(run.createdAt).toLocaleString('ja-JP')}</div>
-      </div>)}
+      {data.runs.map(run=>{
+        const deadline=draftDeadline(run.state,run.due,now);
+        return <div className="line" key={run.id}>
+          <a onClick={openRun} href={projectRunHref(run.projectId,run.id)}>{run.taskPreview||'実行 '+run.id.slice(-10)}</a>
+          <div className="muted">{run.projectName} ／ {run.state==='held'?<HeldStatus run={run}/>:<strong>{deadline?.label??states[run.state]??'状態未記録'}</strong>}{deadline?.showCountdown&&<ExpiryCountdown due={run.due}/>} ／ {new Date(run.createdAt).toLocaleString('ja-JP')}</div>
+        </div>;
+      })}
       {data.total>pageSize&&<div className="pager" aria-label="プロジェクト実行のページ送り">
         <button disabled={offset===0} onClick={()=>changePage(Math.max(0,offset-pageSize))}>前のページ</button>
         <span>{offset+1}–{offset+data.runs.length} / {data.total}件</span>

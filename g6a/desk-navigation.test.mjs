@@ -48,3 +48,44 @@ test('reuse appends only the original instruction and leaves existing input inta
   assert.equal(appendInstruction('本文',null),'本文');
   assert.equal(appendInstruction('','先頭'),'先頭');
 });
+
+test('excerpts map normalized matches back to their original spelling and honor query order',()=>{
+  for(const prefix of ['㍿','ｶﾞ']){
+    assert.equal(excerpt(prefix.repeat(120)+'目印','目印'),'…'+prefix.repeat(8)+'目印');
+  }
+  const text='先着'+'前'.repeat(120)+'ＡＰＩ'+'後'.repeat(120);
+  const expected='…'+'前'.repeat(8)+'ＡＰＩ'+'後'.repeat(89)+'…';
+  assert.equal(excerpt(text,'api 先着'),expected);
+  assert.equal(excerpt(text,'不在 api'),expected);
+});
+
+test('excerpts give long matches priority over leading context',()=>{
+  for(let length=93;length<=101;length++){
+    const term='語'.repeat(length-1)+'末';
+    const expected='…'+'前'.repeat(Math.max(0,100-length))+term.slice(0,100)+'…';
+    assert.equal(excerpt('前'.repeat(120)+term+'後'.repeat(120),term),expected);
+  }
+});
+
+test('excerpts keep graphemes intact at both ends of the window',()=>{
+  for(const grapheme of ['😀','e\u0301','👩‍💻']){
+    const window=grapheme+'前'.repeat(7)+'目印'+'後'.repeat(89)+grapheme;
+    assert.equal(excerpt('  外'+window+'外\n','目印'),'…'+window+'…');
+    for(const query of ['', '不在']){
+      assert.equal(excerpt(' \t'+window+'外\n',query),window+'…');
+    }
+  }
+  assert.equal(excerpt(' \t前\n\n目印\u3000 後\r\n','目印'),'前 目印 後');
+});
+
+test('project order sync accepts storage clears and matching keys only for the configured persistent storage',async()=>{
+  const {shouldSyncProjectOrder}=await import('./request-ui/desk-navigation.mjs');
+  const storageArea={},otherStorageArea={},key='project-order';
+  for(const eventKey of [null,key]){
+    const event={storageArea,key:eventKey};
+    assert.equal(shouldSyncProjectOrder(event,storageArea,key,false),true);
+    assert.equal(shouldSyncProjectOrder({...event,storageArea:otherStorageArea},storageArea,key,false),false);
+    assert.equal(shouldSyncProjectOrder(event,storageArea,key,true),false);
+  }
+  assert.equal(shouldSyncProjectOrder({storageArea,key:'unrelated'},storageArea,key,false),false);
+});
