@@ -30,3 +30,14 @@ test('countdown schedules one-second refreshes only while unexpired',()=>{
   assert.equal(nextExpiryUpdateDelay(10_000,10_000),null);
   assert.equal(nextExpiryUpdateDelay('invalid',10_000),null);
 });
+
+test('only drafts with a valid future deadline show a countdown',async()=>{
+  const {draftDeadline}=await import("./request-ui/expiry-time.mjs");
+  const now=10_000;
+  assert.deepEqual(draftDeadline('draft',now+1,now),{label:'承認待ち',showCountdown:true});
+  assert.deepEqual(draftDeadline('draft',now,now),{label:'期限切れ',showCountdown:false});
+  assert.deepEqual(draftDeadline('draft',now-1,now),{label:'期限切れ',showCountdown:false});
+  assert.deepEqual(draftDeadline('draft','10001',now),{label:'期限を確認できません',showCountdown:false});
+  assert.equal(draftDeadline('running',now+1,now),null);
+  assert.equal(draftDeadline('completed',null,now),null);
+});

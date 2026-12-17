@@ -1,5 +1,5 @@
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
-import {projectGroups,readProjectOrder,updateProjectOrder} from './desk-navigation.mjs';
+import {projectGroups,readProjectOrder,shouldSyncProjectOrder,updateProjectOrder} from './desk-navigation.mjs';
 
 const key='lord.request-ui.project-order.v1';
 function loadOrder(){
@@ -11,7 +11,9 @@ export function useProjectOrder(){
   const [temporary,setTemporary]=useState(false);
   useEffect(()=>{
     function sync(event){
-      if(event.key===key&&!temporary)setOrder(loadOrder()??readProjectOrder(null));
+      let storageArea;
+      try{storageArea=window.localStorage;}catch{return;}
+      if(shouldSyncProjectOrder(event,storageArea,key,temporary))setOrder(loadOrder()??readProjectOrder(null));
     }
     window.addEventListener('storage',sync);
     return ()=>window.removeEventListener('storage',sync);

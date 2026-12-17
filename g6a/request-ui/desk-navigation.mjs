@@ -38,13 +38,109 @@ export function historyEntries(turns,query){
 
 export function excerpt(text,query){
   const flat=text.replace(/\s+/gu,' ').trim();
-  const needle=normalize(query).split(' ').find(term=>term&&normalize(flat).includes(term));
-  const match=needle?normalize(flat).indexOf(needle):0;
-  const start=Math.max(0,match-8);
-  return (start?'…':'')+flat.slice(start,start+100)+(flat.length>start+100?'…':'');
+  const boundaries=[];
+  const segmenter=new Intl.Segmenter(undefined,{granularity:'grapheme'});
+  for(const {index} of segmenter.segment(flat))boundaries.push(index);
+  const count=boundaries.length;
+  boundaries.push(flat.length);
+
+  const composed=flat.normalize('NFKC');
+  const lower=composed.toLowerCase();
+  const searchable=lower.replace(/\s+/gu,' ').trim();
+  let match=-1;
+  let matchLength=0;
+  for(const term of normalize(query).split(' ')){
+    if(!term)continue;
+    match=searchable.indexOf(term);
+    if(match>=0){
+      matchLength=term.length;
+      break;
+    }
+  }
+
+  let start=0;
+  if(match>=0){
+    const enqueue=(queues,point,source)=>{
+      let queue=queues.get(point);
+      if(!queue){
+        queue={sources:[],offset:0};
+        queues.set(point,queue);
+      }
+      queue.sources.push(source);
+    };
+    const dequeue=(queues,point)=>{
+      const queue=queues.get(point);
+      return queue.sources[queue.offset++];
+    };
+
+    // Track source graphemes through canonical reordering and composition.
+    const localSources=new Map();
+    for(let source=0;source<count;source++){
+      const grapheme=flat.slice(boundaries[source],boundaries[source+1]);
+      for(const point of grapheme.normalize('NFKD'))enqueue(localSources,point,source);
+    }
+    const orderedSources=new Map();
+    for(const point of flat.normalize('NFKD')){
+      enqueue(orderedSources,point,dequeue(localSources,point));
+    }
+
+    const lowerSources=[];
+    for(const point of composed){
+      let first=count;
+      let last=-1;
+      for(const part of point.normalize('NFD')){
+        const source=dequeue(orderedSources,part);
+        first=Math.min(first,source);
+        last=Math.max(last,source);
+      }
+      const range={first,last};
+      const width=point.toLowerCase().length;
+      for(let unit=0;unit<width;unit++)lowerSources.push(range);
+    }
+
+    // Translate the search span back through whitespace collapse and trim.
+    const matchEnd=match+matchLength;
+    const trimmedStart=lower.length-lower.trimStart().length;
+    const trimmedEnd=lower.trimEnd().length;
+    let searchOffset=0;
+    let hitStart=count;
+    let hitEnd=-1;
+    for(const run of lower.matchAll(/\s+|\S+/gu)){
+      const from=run.index;
+      const to=from+run[0].length;
+      if(from<trimmedStart||to>trimmedEnd)continue;
+      const whitespace=lower[from]===' '||/\s/u.test(lower[from]);
+      const nextOffset=searchOffset+(whitespace?1:to-from);
+      if(nextOffset>match&&searchOffset<matchEnd){
+        const firstUnit=whitespace?from:from+Math.max(0,match-searchOffset);
+        const endUnit=whitespace?to:from+Math.min(to-from,matchEnd-searchOffset);
+        for(let unit=firstUnit;unit<endUnit;unit++){
+          const {first,last}=lowerSources[unit];
+          hitStart=Math.min(hitStart,first);
+          hitEnd=Math.max(hitEnd,last);
+        }
+      }
+      searchOffset=nextOffset;
+      if(searchOffset>=matchEnd)break;
+    }
+
+    const hitLength=hitEnd-hitStart+1;
+    start=hitStart-Math.min(hitStart,8,Math.max(0,100-hitLength));
+  }
+
+  const end=Math.min(count,start+100);
+  return (start?'…':'')+flat.slice(boundaries[start],boundaries[end])+(end<count?'…':'');
 }
 
 export function appendInstruction(draft,instruction){
   if(typeof instruction!=='string'||!instruction.trim())return draft;
   return draft+(draft&&!draft.endsWith('\n')?'\n':'')+instruction;
+}
+
+export function shouldSyncProjectOrder(event, storageArea, key, temporary) {
+  return (
+    temporary === false &&
+    event.storageArea === storageArea &&
+    (event.key === null || event.key === key)
+  );
 }

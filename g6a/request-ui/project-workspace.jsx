@@ -1,8 +1,9 @@
 import React,{useCallback,useEffect,useRef,useState} from 'react';
 import {api} from './client.mjs';
+import {DeliveryTotal,StatusBadge} from './delivery-status.jsx';
 import {ConversationHistory} from './conversation-history.jsx';
 import {matchesFilter} from './desk-navigation.mjs';
-import {goalSources,reconcileSessionDraft,updateSessionDraft} from './project-inputs.mjs';
+import {goalSources,reconcileSessionDraft,referenceBudget,updateSessionDraft} from './project-inputs.mjs';
 import {fundingLabels} from '../../g4b/codex-funding.mjs';
 
 const tabs=[['consultation','相談'],['goal','GOAL'],['planning','仕様'],['progress','進捗'],['artifacts','成果物'],['settings','プロジェクト設定']];
@@ -57,6 +58,7 @@ function Consultation({project,data,selected,onSelect,reload,active}){
     [busy,setBusy]=useState(false),[error,setError]=useState(''),[drafts,setDrafts]=useState(()=>new Map());
   const {message='',human='',keys=[],uncertain=null}=drafts.get(selected)??{};
   const refs=keys.map(key=>data.references.find(ref=>referenceKey(ref)===key)).filter(Boolean);
+  const references=referenceBudget(refs);
   const missing=refs.length!==keys.length;
   const bytes=new TextEncoder().encode(message.trim()).length;
   const titleTooLong=new TextEncoder().encode(title.trim()).length>160;
@@ -133,7 +135,7 @@ function Consultation({project,data,selected,onSelect,reload,active}){
     }catch(cause){setError(cause.message);}finally{setBusy(false);}
   }
   const info=data.sessions.find(row=>row.id===selected);
-  const blocked=!current?.canSend||!data.consultation.canSend||!!uncertain||missing||bytes>2200;
+  const blocked=!current?.canSend||!data.consultation.canSend||!!uncertain||missing||bytes>2200||references.overLimit;
   return <>
     <Section title="相談">
       <div className="project-workspace-inline-actions">
@@ -180,6 +182,12 @@ function Consultation({project,data,selected,onSelect,reload,active}){
           </label>;
         })}
       </fieldset>}
+      <p className="muted">参照の件数 {refs.length}件（上限8件）・使用量 {references.bytes.toLocaleString('ja-JP')}バイト（上限12,000バイト）</p>
+      {references.overLimit&&<p className="notice" role="alert">
+        {refs.length>8&&'参照の件数が上限の8件を超えています。'}
+        {references.bytes>12000&&'参照の合計サイズが上限の12,000バイトを超えています。'}
+        添付する参照のチェックを外してください。
+      </p>}
       <button className="primary" disabled={busy||blocked||!message.trim()} onClick={()=>{
         setPreview({id:current.id,seq:current.nextSeq,message:message.trim(),refs:[...refs],
           fundingMode:data.consultation.fundingMode,key:crypto.randomUUID()});
@@ -400,10 +408,14 @@ export function ProjectWorkspace({project,settings,legacy,onRefresh}){
       <div hidden={tab!=='goal'}><Goals active={tab==='goal'} project={project.id} data={data} selectedSession={selected} reload={reload}/></div>
       {tab==='planning'&&<Specifications data={data}/>}
       {tab==='progress'&&<Section title="実行状況"><Rows items={data.runs} render={run=><>
-        <strong>{state(run.state)}</strong><p>{run.id} · {new Date(run.created).toLocaleString('ja-JP')}</p>{run.reason&&<p>{run.reason}</p>}
+        {run.state==='held'?<StatusBadge state="held"/>:<strong>{state(run.state)}</strong>}<p>{run.id} · {new Date(run.created).toLocaleString('ja-JP')}</p>{run.reason&&<p>{run.reason}</p>}
       </>}/></Section>}
-      {tab==='artifacts'&&<Section title="成果物と検収"><Rows items={data.artifacts} getKey={item=>item.id+':'+item.digest} render={item=><>
-        <strong>{item.title}</strong><p>{state(item.state)} · {item.digest}</p>
+      {tab==='artifacts'&&<Section title={<>成果物と検収 <DeliveryTotal count={data.visibleDeliveryCount}/></>}><Rows items={data.artifacts} getKey={item=>item.id+':'+item.digest} render={item=><>
+        <strong>{item.title}</strong>
+        <p>{item.state==='held'?<StatusBadge state="held"/>:state(item.state)}{' '}
+          {typeof item.deliveryConfirmed==='boolean'&&<StatusBadge state={item.deliveryConfirmed?'delivered':'unconfirmed'}/>}
+        </p>
+        <code>{item.digest}</code>
         {item.counts&&<p>確認済み {item.counts.verified} · 未達 {item.counts.unmet} · 確認不能 {item.counts.unverifiable}</p>}
       </>}/></Section>}
       <div hidden={tab!=='settings'}>{settings}</div>

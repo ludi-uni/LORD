@@ -3,8 +3,9 @@ import test from 'node:test';
 import fs from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {Core} from '../g2/core.mjs';
-import {modelRows,parseCliModels} from './cli-models.mjs';
+import {checkCodexFunding,fundingMetadata,readFundingMetadata,modelRows,parseCliModels} from './cli-models.mjs';
 import {buildConnections} from './orchestration-connections.mjs';
 import {migrateOrchestration,projectOrchestration} from './project-orchestration.mjs';
 import {appFor} from './server.mjs';
@@ -22,6 +23,38 @@ function fixture(t,discover,configured={}){
   const service=projectOrchestration(core,connections);
   return {root,core,connections,service};
 }
+
+test('Codex included-only accepts a single reported window and rejects unknown spend or identity',()=>{
+  const subscription={account:{type:'chatgpt',email:'not retained'}};
+  const limits={primary:{usedPercent:30,windowDurationMins:10080},secondary:null,credits:{hasCredits:false,unlimited:false}};
+  const check=x=>fundingMetadata(subscription,{rateLimits:{...limits,...x}});
+  assert.deepEqual(check({}),{state:'available',eligible:true,credits:false,additionalSpend:false});
+  assert.equal(check({secondary:{usedPercent:100,windowDurationMins:60}}).state,'exhausted');
+  for(const bad of [{primary:null},{secondary:{}},{primary:{usedPercent:101,windowDurationMins:10}},
+    {credits:null},{credits:{unlimited:false,hasCredits:true}},{credits:{hasCredits:false,unlimited:true}}]){
+    assert.notEqual(check(bad).additionalSpend,false);
+  }
+  assert.equal(fundingMetadata({account:{type:'apiKey'}},{rateLimits:limits}).eligible,null);
+});
+
+test('Codex funding probe only reads the account and quota, and omits all account identifiers',async t=>{
+  const cwd=fs.mkdtempSync(path.join(tmpdir(),'lord-funding-rpc-'));
+  t.after(()=>fs.rmSync(cwd,{recursive:true,force:true}));
+  const script=fileURLToPath(new URL('./fixtures/fake-codex-app-server.mjs',import.meta.url));
+  const probe=async(scenario={})=>{
+    fs.writeFileSync(path.join(cwd,'fake-scenario.json'),JSON.stringify({
+      account:{type:'chatgpt',email:'do-not-record@example.invalid'},credits:{unlimited:false,hasCredits:false},...scenario
+    }));
+    return readFundingMetadata(process.execPath,[script],{cwd,env:{CODEX_HOME:cwd},signal:AbortSignal.timeout(5000)});
+  };
+  assert.deepEqual(await probe(),{state:'available',credits:false,eligible:true,additionalSpend:false});
+  assert.equal((await probe({used:100})).state,'exhausted');
+  assert.notEqual((await probe({credits:{hasCredits:true,unlimited:false}})).additionalSpend,false);
+  assert.equal((await probe({account:{type:'apiKey'}})).eligible,null);
+  await assert.rejects(probe({limitsError:true}));
+  const calls=fs.readFileSync(path.join(cwd,'calls.log'),'utf8').trim().split(/\r?\n/);
+  assert.deepEqual(calls,Array(5).fill(['initialize','account/read','account/rateLimits/read']).flat());
+});
 
 test('Devin includes variant IDs and aliases, not family slugs or billing metadata',()=>{
   const data=parseCliModels('devin',JSON.stringify({families:[{family_label:'SWE',slug:'not-an-id',aliases:['swe'],
@@ -49,6 +82,14 @@ test('text catalogs reject login messages, malformed identifiers and empty lists
     assert.throws(()=>parseCliModels('agy',raw));
   }
   for(const id of ['-exec','abc\nxyz','x'.repeat(121),'','__proto__','a;echo','model name'])assert.throws(()=>modelRows([{id}]));
+});
+
+test('included-only funding probe never launches for an unsupported mode or model',async()=>{
+  const controller=new AbortController();controller.abort();
+  assert.deepEqual(await checkCodexFunding({signal:controller.signal,model:'gpt-6.2-sol',mode:'existing-credits'}),
+    {state:'unknown',eligible:null,additionalSpend:null,credits:null});
+  assert.deepEqual(await checkCodexFunding({model:'bad model',mode:'included-only'}),
+    {state:'unknown',eligible:null,additionalSpend:null,credits:null});
 });
 
 test('only explicit refresh reads the CLI; changes, stale fallback and restart keep the correct IDs',async t=>{

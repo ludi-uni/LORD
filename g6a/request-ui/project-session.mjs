@@ -54,7 +54,8 @@ export function projectDraft(stored,project){
     const selected=stored?(sameGeneration&&stored.binding===binding&&sameRecipients?stored.stageFileActions?.[role]:null):project.fileActionDefaults?.[role];
     return [role,stageAccess[role]==='edit'&&project.normalPermissionId&&Array.isArray(selected)?[...selected]:[]];
   }));
-  return {text:'',access:'edit',...draft,binding,permissionGeneration,recipients,stageAccess,stageFileActions};
+  return {text:'',access:'edit',...draft,binding,permissionGeneration,recipients,stageAccess,stageFileActions,
+    ...(stored?.alternative?{alternative:undefined}:{})};
 }
 
 export function pollProjectRuns(refresh,{set=setTimeout,clear=clearTimeout}={}){

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {projectRunHref,readProjectRunRoute,matchesProjectRun} from './request-ui/project-run-route.mjs';
+import {focusPendingProjectRun,projectRunHref,readProjectRunRoute,matchesProjectRun} from './request-ui/project-run-route.mjs';
 
 test('a project run link restores both record IDs and rejects ambiguous targets',()=>{
   const projectId='test-project',runId='orch-test';
@@ -60,4 +60,39 @@ test('opening a run checkpoints both browser entries before routing and keeps se
     assert.equal(entry.href.includes(view.query),false);
   }
   assert.deepEqual([events[0].oldURL,events[0].newURL],entries.map(entry=>entry.href));
+});
+
+test('an explicit run open aligns its panel once and only after that run arrives',()=>{
+  const calls=[],pending={current:{id:'new',align:true}};
+  const heading={focus:options=>calls.push(['focus',options])};
+  const panel={style:{scrollMarginTop:''},closest:()=>null,querySelector:()=>null,
+    scrollIntoView:options=>calls.push(['scroll',options])};
+  const apply=(id,h=heading)=>focusPendingProjectRun(pending,id,h,panel,{});
+  apply('old');apply('new',null);
+  assert.deepEqual(calls,[]);
+  apply('new');apply('new');
+  assert.deepEqual(calls,[['focus',{preventScroll:true}],['scroll',{block:'start',behavior:'instant'}]]);
+  assert.equal(pending.current,null);
+  // Action feedback and a newly created draft keep native focus behavior.
+  pending.current={id:'draft',align:false};
+  apply('draft');apply('draft');
+  assert.deepEqual(calls.slice(2),[['focus',undefined]]);
+});
+
+test('history allows for wrapped sticky tabs, but not static tabs, and restores the panel margin',()=>{
+  const margins=[];
+  let height=121.5,position='sticky';
+  const tabs={getBoundingClientRect:()=>({height})};
+  const workspace={querySelector:selector=>selector==='.project-workspace-tabs'?tabs:null};
+  const panel={style:{scrollMarginTop:'2px'},closest:selector=>selector==='.project-workspace'?workspace:null,
+    querySelector:selector=>selector===':scope > .return-list'?{}:null,
+    scrollIntoView:()=>margins.push(panel.style.scrollMarginTop)};
+  const win={getComputedStyle:element=>{assert.equal(element,tabs);return {position};}};
+  const open=()=>{
+    const pending={current:{id:'run',align:true}};
+    focusPendingProjectRun(pending,'run',{focus(){}},panel,win);
+    assert.equal(panel.style.scrollMarginTop,'2px');
+  };
+  open();height=62;open();position='static';open();
+  assert.deepEqual(margins,['128px','68px','6px']);
 });

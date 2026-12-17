@@ -106,7 +106,7 @@ export async function withCatalogProfile(id,read){
 }
 const denyDevin=['read','edit','grep','glob','exec','Read(/**)','Write(/**)','Fetch(https://*/*)','Fetch(http://*/*)','mcp__*'];
 const denyAgy=['read_file','write_file','read_url','execute_url','command','mcp'].map(action=>action+'(*)');
-export async function cliRequest(id,prompt,cwd,home,model=null,qualificationCall=null,callSessionId=null,diagnostic=false){
+export async function cliRequest(id,prompt,cwd,home,model=null,qualificationCall=null,callSessionId=null,diagnostic=false,structuredUsage=false){
   if(model!==null&&(typeof model!=='string'||!model||model.startsWith('-')||model.trim()!==model||/[\u0000-\u001f\u007f]/.test(model)))throw Error('モデル名を確認してください。');
   const selection=model===null?[]:['--model',model];
   if(id==='codex'){
@@ -114,7 +114,7 @@ export async function cliRequest(id,prompt,cwd,home,model=null,qualificationCall
     const flags=[...restrictions],at=flags.indexOf('cli_auth_credentials_store="keyring"');
     if(at<1||flags[at-1]!=='-c')throw Error('Codexの設定を確認してください。');
     flags.splice(at-1,2);
-    return {args:['exec','--ephemeral','--ignore-user-config','--ignore-rules','--skip-git-repo-check',
+    return {args:['exec','--ephemeral','--ignore-user-config','--ignore-rules','--skip-git-repo-check',...(structuredUsage?['--json']:[]),
       ...flags,'-c','model_provider="openai"','--model',model??'gpt-6.2-sol','--color','never','-'],input:prompt};
   }
   if(id==='claude')return {args:[...selection,...(diagnostic?['--session-id',callSessionId??randomUUID()]:[]),'--print','--output-format',diagnostic?'json':'text','--input-format','text','--safe-mode','--restricted','--tools','','--permission-mode','plan','--permission-prompts','none','--strict-mcp-config','--disable-slash-commands','--no-session-persistence'],input:prompt};
@@ -155,6 +155,26 @@ export function parseClaudeResult(text,expectedSessionId=null){
   const providerReportedCostUsdEstimate=safeNumber(value.total_cost_usd);
   return {text:value.result,diagnostic:{receivedStructuredFinalResult:true,...(sessionId?{providerSessionId:sessionId}:{}),...(model?{providerModel:model}:{}),...(Object.keys(usage).length?{providerUsage:usage}:{}),...(providerReportedCostUsdEstimate!==undefined?{providerReportedCostUsdEstimate,providerCostLabel:'provider-reported estimate; not verified billed amount'}:{})}};
 }
+export function parseCodexExecResult(text){
+  let rows;try{rows=text.split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line));}catch{throw Error('Codexの構造化完了結果を確認できません。');}
+  if(!rows.length||rows.at(-1)?.type!=='turn.completed'||rows.filter(row=>row?.type==='turn.completed').length!==1||
+    rows.some(row=>typeof row?.type!=='string'||/failed|error/i.test(row.type)))throw Error('Codexの構造化完了結果を確認できません。');
+  const messages=rows.filter(row=>row.type==='item.completed'&&row.item?.type==='agent_message');
+  const last=messages.at(-1)?.item;
+  // Older clients omit phase. Never take an unlabelled multi-message stream
+  // or a partial answer as the response to an approved operation.
+  if(typeof last?.text!=='string'||!last.text.trim()||
+    !(messages.length===1&&last.phase==null||last.phase==='final_answer'&&
+      messages.slice(0,-1).every(row=>['commentary','partial_answer'].includes(row.item.phase))))
+    throw Error('Codexの構造化完了結果を確認できません。');
+  const usage=rows.at(-1).usage,read=key=>safeNumber(usage?.[key]);
+  return {text:last.text,usage:{inputTokens:read('input_tokens'),outputTokens:read('output_tokens'),cachedInputTokens:read('cached_input_tokens')}};
+}
+function usageReport(onUsage,value){
+  if(typeof onUsage!=='function')return;
+  const report={};for(const key of ['model','inputTokens','outputTokens','cachedInputTokens','estimatedUSD'])if(value[key]!==undefined)report[key]=value[key];
+  try{onUsage(report);}catch{/* Observation cannot change a completed dispatch. */}
+}
 export function childEnvironment(id,home){
   const env={};
   for(const name of ['SystemRoot','WINDIR','PATH','TEMP','TMP','ComSpec','LANG'])if(process.env[name])env[name]=process.env[name];
@@ -163,16 +183,18 @@ export function childEnvironment(id,home){
   if(id==='claude')env.CLAUDE_CONFIG_DIR=home;
   return env;
 }
-export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=null,normalProjectId,normalWorkspaceIdentity,onDiagnostic,onBeforeContact,onContact,spawnProcess=spawn}={}){
+export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=null,normalProjectId,normalWorkspaceIdentity,onDiagnostic,onUsage,onBeforeContact,onContact,spawnProcess=spawn}={}){
   const normalWorkspace=normalProjectId!==undefined;
   if(!entries.has(id)||(!normalWorkspace&&!path.isAbsolute(cwd))||normalWorkspace&&(id!=='devin'||qualificationCall!==null||!normalWorkspaceIdentity)||typeof prompt!=='string'||!prompt.trim())throw Error('CLIの要求を確認してください。');
   signal?.throwIfAborted();
   const config=await configuration(id,process.env);if(!config)throw Error('CLIの登録と専用の認証設定を確認してください。');
   const run=async workingDirectory=>{
     const {binary,env}=await projectRuntime(id,config,{signal});
+    const structuredUsage=typeof onUsage==='function';
     const claudeDiagnostic=id==='claude'&&typeof onDiagnostic==='function';
-    const claudeSessionId=claudeDiagnostic?randomUUID():null;
-    const request=await cliRequest(id,prompt,workingDirectory,config.home,model,qualificationCall,claudeSessionId,claudeDiagnostic);
+    const claudeStructured=id==='claude'&&(claudeDiagnostic||structuredUsage);
+    const claudeSessionId=claudeStructured?randomUUID():null;
+    const request=await cliRequest(id,prompt,workingDirectory,config.home,model,qualificationCall,claudeSessionId,claudeStructured,structuredUsage);
     try{
       const {args,input}=request;
       // The caller rechecks approval immediately after it owns the shared
@@ -199,14 +221,21 @@ export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=nu
           const localOutcome=abortOutcome()??(overflow?'output-limit':'close');
           if(code!==0||overflow||processError){report({event:'closed',localOutcome,exitCode:code??null,closeSignal:closeSignal??null,receivedStructuredFinalResult:false});reject(Error('CLIが正常終了しませんでした。'));return;}
           const result=Buffer.concat(chunks).toString('utf8');
-          if(claudeDiagnostic){
+          if(claudeStructured){
             try{const parsed=parseClaudeResult(result,claudeSessionId);report({event:'closed',localOutcome,exitCode:code,closeSignal:closeSignal??null,...parsed.diagnostic});resolve(result);}
             catch{report({event:'closed',localOutcome,exitCode:code,closeSignal:closeSignal??null,receivedStructuredFinalResult:false});reject(Error('CLIが正常終了しませんでした。'));}
           }else resolve(result);
         });
         try{signal?.throwIfAborted();child.stdin.end(input);}catch(error){child.kill();}
       });
-      return cliResult(id,output,{diagnostic:claudeDiagnostic});
+      if(id==='codex'&&structuredUsage){const parsed=parseCodexExecResult(output);usageReport(onUsage,{model:undefined,...parsed.usage});return parsed.text;}
+      if(id==='claude'&&claudeStructured){
+        const parsed=parseClaudeResult(output,claudeSessionId),usage=parsed.diagnostic.providerUsage??{};
+        usageReport(onUsage,{model:parsed.diagnostic.providerModel,inputTokens:usage.input_tokens,outputTokens:usage.output_tokens,
+          cachedInputTokens:usage.cache_read_input_tokens,estimatedUSD:parsed.diagnostic.providerReportedCostUsdEstimate});
+        return parsed.text;
+      }
+      return cliResult(id,output,{diagnostic:false});
     }finally{await request.cleanup?.();}
   };
   const release=await acquireRuntime(runtimeKey(config.home),signal);

@@ -16,11 +16,18 @@ import {ProjectRunList} from './project-run-list.jsx';
 import {detailComposer,openSystemFromSpec,systemSpecOrigin} from './detail-route.mjs';
 import {readProjectRunRoute,projectRunListOrigin,openProjectRunFromList} from './project-run-route.mjs';
 import {ProjectOrchestration,ParallelSettings,ProjectControls} from './project-orchestration.jsx';
+import {DeliveryTotal,StatusBadge} from './delivery-status.jsx';
 import {WindowsSettings} from './windows-settings.jsx';
 import './style.css';
 
 const tabs=['会話','仕様','計画と承認','進捗','成果物'];
 const status={consult:'仕様未確定','plan-ready':'仕様を確認できます',approve:'承認待ち',blocked:'承認できません',expired:'承認受付終了','awaiting-start':'開始の記録待ち',working:'作業開始を観測',verifying:'検収手続の開始を観測','external-unknown':'外部結果が未確定','verification-failed':'検収不合格','verification-unavailable':'検収環境の問題・判定不能','delivery-failed':'検収合格・納品処理に失敗',delivered:'納品済み',held:'保留','held-deadline':'期限により保留',overdue:'計画の期限を超過','freshness-unknown':'継続・鮮度は不明','work-time-unknown':'作業時刻は不明','stopped-before-request':'モデル実行要求の送信前に停止','request-unconfirmed':'送信・受付を確認できない',preparing:'実行準備を観測','stage-limit-exceeded':'工程上限を超過',undetermined:'状態未確定',failed:'実行が正常終了しませんでした'};
+
+function RequestStatus({stateKey,fallback='状態未確定'}){
+  if(stateKey==='held'||stateKey==='held-deadline')return <StatusBadge state="held">{status[stateKey]}</StatusBadge>;
+  if(stateKey==='delivered')return <StatusBadge state="delivered"/>;
+  return status[stateKey]??fallback;
+}
 const labels={target:'対象',goal:'目的',version:'承認対象の版',outputs:'成果物',requirements:'要求（全件）',constraints:'制約（全件）',scope:'許可されたファイル・ディレクトリ',ops:'パスごとの許可操作',acceptance:'独立検収の条件',notVerified:'独立検収で保証されないこと',routes:'使用するAIと役割',budget:'起動回数上限',maxJPY:'費用上限',workDue:'作業期限',acceptUntil:'承認受付期限',destination:'外部送信先',content:'外部送信する内容',classification:'情報区分',effects:'外部作用と対象',irreversible:'取り消せない操作',tools:'使用ツール',conditions:'承認条件・状態'};
 const reason={
   'native-resource-review-not-recomputed':'試験の資源確認はこの画面では再評価していません。','native-preflight-not-run':'実行前の環境確認は未評価です。','source-binding-not-revalidated':'元の仕様との束縛は読み取り時には再検証していません。',
@@ -326,7 +333,7 @@ function AttentionRow({item:x,open,view}) {
         recordId(t.trialId)?<button className="attention-primary" onClick={()=>open(types[1],t.trialId)}>{content}</button>:<a className="attention-primary" href="#system">{content}</a>}
       {t.requestId&&kind!=='deliveries'&&kind!=='decisions'&&title!==x.reason&&<p className="attention-reason">{x.reason}</p>}
       {kind==='decisions'&&x.action&&<p className="attention-reason">{x.action}</p>}
-      <div className="attention-meta"><span className="attention-status">{label}</span>{heldError&&<span className="attention-status" data-view={kind==='held'?'errors':'held'}>{kind==='held'?(status[x.stateKey]??'エラー'):'保留'}</span>}{key&&<small>#{key.slice(-10)}</small>}</div>
+      <div className="attention-meta">{x.category==='arrived'&&x.deliveryStatus==='viewed'?<StatusBadge state="unconfirmed">{label}</StatusBadge>:<span className="attention-status">{label}</span>}{heldError&&<span className="attention-status" data-view={kind==='held'?'errors':'held'}>{kind==='held'?(status[x.stateKey]??'エラー'):'保留'}</span>}{key&&<small>#{key.slice(-10)}</small>}</div>
       {heldError&&<small>同じ依頼が保留とエラーの両方に表示されます。</small>}
       <details><summary>詳細・根拠</summary><p>{x.reason}</p>{x.impact&&x.impact!==x.reason&&<p>{x.impact}</p>}<p>{x.clearsWhen}</p>{x.stateKey==='system-block'&&Array.isArray(x.source)?<ul>{x.source.map((b,i)=><li key={i}>{reason[b.reason]??'システムで状態を確認してください。'}</li>)}</ul>:<Facts value={x.source}/>}</details>
     </div>
@@ -460,7 +467,7 @@ function List({refresh,reload,act,busy,view,setView,returnHref,projectReturn,cle
     {!archived&&!filter&&<ProjectRunList key={projectReturn?.href??''} search={search} refresh={refresh} returnHref={projectReturn?.href} openRun={event=>openProjectRunFromList(event,view)} offset={view.projectRunOffset??0} setOffset={offset=>setView(prev=>({...prev,projectRunOffset:offset}))}/>}
     <h2>{archived?'アーカイブ済みの通常の依頼':'通常の依頼'} {!filtering&&a.data&&<small className="view-total">{a.data.total}件</small>}</h2>
     <Load result={a} retry={reload}>{d=>{const rows=d.requests,canOrganize=rows.some(r=>r.canOrganize===true);return <>{filtering&&<p role="status">{search&&<>「{search}」の</>}検索結果 <strong>{d.total}件</strong></p>}{canOrganize&&<p className="muted">アーカイブしても作業や承認は続きます。必要になれば、アーカイブ済みの一覧から戻せます。</p>}
-    {!rows.length&&<p className="empty-list" role="status">{filtering?archived?'条件に一致するアーカイブ済みの依頼はありません。検索条件を変えるか、条件をクリアしてください。':'条件に一致する通常の依頼はありません。検索条件を変えるか、条件をクリアしてください。':archived?'アーカイブ済みの依頼はありません。上の「通常の依頼を表示」で一覧に戻れます。':'通常の依頼はまだありません。上の「新しい相談を始める」から相談を作成できます。'}</p>}{rows.map(r=><article key={r.id} className="panel compact request-list-item"><a className="request-title" data-request={r.id} href={viewHref(r.id,workspace?requestStep(r)?.tab:0)}>{r.title??'名称未記録の依頼'}</a><p>{status[r.state.key]??'状態未確定'} · {identity[r.identity]} · {r.id.slice(-10)} {r.relationKinds?.map(k=>` · ${relation[k]??k}`)}</p>
+    {!rows.length&&<p className="empty-list" role="status">{filtering?archived?'条件に一致するアーカイブ済みの依頼はありません。検索条件を変えるか、条件をクリアしてください。':'条件に一致する通常の依頼はありません。検索条件を変えるか、条件をクリアしてください。':archived?'アーカイブ済みの依頼はありません。上の「通常の依頼を表示」で一覧に戻れます。':'通常の依頼はまだありません。上の「新しい相談を始める」から相談を作成できます。'}</p>}{rows.map(r=><article key={r.id} className="panel compact request-list-item"><a className="request-title" data-request={r.id} href={viewHref(r.id,workspace?requestStep(r)?.tab:0)}>{r.title??'名称未記録の依頼'}</a><p><RequestStatus stateKey={r.state.key}/> · {identity[r.identity]} · {r.id.slice(-10)} {r.relationKinds?.map(k=>` · ${relation[k]??k}`)}</p>
     {r.canOrganize===true&&<><button disabled={busy} onClick={()=>manage({action:archived?'restore':'archive',id:r.id},{action:archived?'restore':'archive',title:r.title??'名称未記録の依頼',id:r.id})}>{archived?'アーカイブから戻す':'アーカイブする'}</button>{name?.id===r.id?<form onSubmit={e=>{e.preventDefault();if(!busy&&name.title.trim())manage({action:'rename',id:r.id,title:name.title.trim()},{action:'rename',title:name.title.trim(),id:r.id},()=>{N(null);restoreRenameFocus(r.id);});}}><label>依頼名<input ref={renameInput} readOnly={busy} value={name.title} maxLength={120} onChange={e=>N({id:r.id,title:e.target.value})} onKeyDown={e=>{if(e.key==='Escape'&&!busy&&!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229){e.preventDefault();cancelRename();}}}/></label><button disabled={busy||!name.title.trim()}>保存</button> <button type="button" disabled={busy} onClick={cancelRename}>キャンセル</button></form>:<button type="button" data-rename-id={r.id} disabled={busy} onClick={()=>N({id:r.id,title:r.title??''})}>名前を変更</button>}</>}
     </article>)}<Pager value={d} offset={offset} limit={limit} set={next=>{focusPage(next);update({offset:next});}}/></>;}}</Load></>;
 }function recordsFor(plan) {
@@ -702,6 +709,7 @@ function Detail({d,tab,planId,dialogRows,dialogLoadError,cap,store,act,open,navi
   const recovery=cap?.recoveries?.find(r=>r.dialog===id&&(!planId||r.id===planId)&&d.plans.some(p=>p.id===r.id))??
     cap?.recoveries?.find(r=>r.kind==='improvement'&&(!planId||r.id===planId)&&d.relations.some(x=>x.kind==='improvement'&&(x.toPlanId===r.id||x.toRequestId===r.requestId)));
   const visiblePlans=planId?d.plans.filter(p=>p.id===planId):d.plans;
+  const deliveryCount=visiblePlans.reduce((n,plan)=>n+plan.deliveries.length,0);
   const visibleSpecs=planDialog?d.specifications.filter(s=>s.dialogId===planDialog):d.specifications;
   const failed=visiblePlans.filter(p=>['verification-failed','verification-unavailable'].includes(p.state.key)).flatMap(p=>p.observations.filter(o=>o.kind==='verification'&&o.pass===false).slice(-1));
   const failureText=v=>({ 'expected-mismatch':'検収例の期待結果と一致しませんでした。','environment-failure':'検収環境の問題により、候補の正しさは判定できませんでした。','permission-denied':'検収環境で許可されない操作を検出しました。','artifact-format':'候補の形式を確認できませんでした。','abnormal-termination':'検収手続が正常に終了しませんでした。'})[v.reason]??'確認できた検収結果に合格記録がありません。';
@@ -718,7 +726,7 @@ function Detail({d,tab,planId,dialogRows,dialogLoadError,cap,store,act,open,navi
     if(editOutdated&&!discardEdit&&document.activeElement===document.body)staleEditHeading.current?.focus();
   },[editOutdated,discardEdit]);
   const localPlanReason=({ 'spec-incomplete':'計画にできる仕様版がまだありません。相談または仕様を見直してください。','existing-plan':'この依頼には既に計画があります。確認・作り直しの可否は現在の計画によります。','improvement-draft':'改善元との関係と、新しい仕様版を確認してください。','identity-unconfirmed':'依頼への所属を確認できません。'})[planReason];
-  return <><header className="heading"><p className="eyebrow">{identity[d.identity]} · {d.id.slice(-10)}</p><h1>{d.title??(d.state.key==='consult'&&d.conversations.length===1&&d.conversations[0].turns.length===0?'新しい相談':'名称未記録の依頼')}</h1><p ref={consultationStatus} tabIndex={-1} role="status">{heldHere&&tab===0?'作業は保留・相談を見直せます':d.state.key==='consult'?consultationLabel:nextStep?.tab===2?'計画の確認が必要です':status[d.state.key]??'状態未確定'}</p></header>
+  return <><header className="heading"><p className="eyebrow">{identity[d.identity]} · {d.id.slice(-10)}</p><h1>{d.title??(d.state.key==='consult'&&d.conversations.length===1&&d.conversations[0].turns.length===0?'新しい相談':'名称未記録の依頼')}</h1><p ref={consultationStatus} tabIndex={-1} role="status">{heldHere&&tab===0?<><StatusBadge state="held"/> 相談を見直せます</>:d.state.key==='consult'?consultationLabel:nextStep?.tab===2?'計画の確認が必要です':<RequestStatus stateKey={d.state.key}/>}</p></header>
     {!!d.unsettled.length&&<div role="status" className="notice">この依頼に外部結果が未確定の処理が {d.unsettled.length} 件あります。再送しません。<a href="#system">影響と保守を確認</a></div>}
     {!!d.membershipIssues.length&&<p className="notice">一部の所属・関係を確認できないため、推測で結び付けていません。</p>}
     {d.relations.length>0&&<div className="links">{d.relations.filter(r=>requestId(r.toRequestId)).map((r,i)=><a key={i} href={viewHref(r.toRequestId)}>{relation[r.kind]??'関連依頼'} · {r.toRequestId.slice(-10)}</a>)}</div>}
@@ -760,16 +768,16 @@ function Detail({d,tab,planId,dialogRows,dialogLoadError,cap,store,act,open,navi
       {canRecover&&<><p>以前の計画・承認・納品を保持し、別の未承認計画を作ります。承認や実行は別の操作です。</p><button disabled={!!edit||store.busy} onClick={()=>act(async()=>{await api(`projects/${recovery.id}/recover`,{body:{dialog:id,revision:rev.rev,digest:recovery.digest}});navigate(d.id,2);})}>{recovery.kind==='improvement'?'改善用の未承認計画を作る':'新しい未承認計画を作る'}</button></>}</div>}
     </>}
     {planId&&tab>=2&&!cap?.workspaceRequest&&(d.plans.length>1||!visiblePlans.length)&&<p className="muted">{visiblePlans.length?'選択した計画を表示しています。':'選択した計画を表示できません。'} <a href={viewHref(d.id,tab)}>この依頼の全計画を見る</a></p>}
-    {tab===2&&!cap?.workspaceRequest&&<><h2>計画と承認</h2>{!visiblePlans.length&&<p>計画はまだありません。</p>}{visiblePlans.map(p=><article className="line" key={p.id}><strong>{status[p.state.key]??p.recordedState}</strong><p>計画 {p.id.slice(-10)} · 作業期限 {format(p.due)}</p>{p.approval&&<button onClick={()=>open(types[0],p.id)}>内容を確認{p.approvedAt?'（承認済み・閲覧のみ）':''}</button>}{p.approvedAt&&<p>承認記録：{format(p.approvedAt)}</p>}</article>)}</>}
-    {tab===3&&!cap?.workspaceRequest&&<><h2>進捗・観測記録</h2>{!visiblePlans.length&&<p>計画の実行記録はありません。</p>}{visiblePlans.map(p=><article className="line" key={p.id}><h3>計画 {p.id.slice(-10)} · {status[p.state.key]??'状態未確定'}</h3>{p.state.key==='verification-failed'&&<div className="notice">
+    {tab===2&&!cap?.workspaceRequest&&<><h2>計画と承認</h2>{!visiblePlans.length&&<p>計画はまだありません。</p>}{visiblePlans.map(p=><article className="line" key={p.id}><strong><RequestStatus stateKey={p.state.key} fallback={p.recordedState}/></strong><p>計画 {p.id.slice(-10)} · 作業期限 {format(p.due)}</p>{p.approval&&<button onClick={()=>open(types[0],p.id)}>内容を確認{p.approvedAt?'（承認済み・閲覧のみ）':''}</button>}{p.approvedAt&&<p>承認記録：{format(p.approvedAt)}</p>}</article>)}</>}
+    {tab===3&&!cap?.workspaceRequest&&<><h2>進捗・観測記録</h2>{!visiblePlans.length&&<p>計画の実行記録はありません。</p>}{visiblePlans.map(p=><article className="line" key={p.id}><h3>計画 {p.id.slice(-10)} · <RequestStatus stateKey={p.state.key}/></h3>{p.state.key==='verification-failed'&&<div className="notice">
         <p>{failureText(p.observations.findLast(o=>o.kind==='verification'&&o.pass===false)??{})} 候補は納品されていません。</p>
         <a href={viewHref(d.id,1,p.id)}>仕様を見直す</a>
       </div>}
       {p.state.key==='verification-unavailable'&&<p className="notice">検収環境の問題で結果を判定できませんでした。下の観測記録で停止した工程を確認してください。</p>}
-      {p.state.key==='held-deadline'&&<p className="notice">作業期限を過ぎたため保留になりました。下の記録で最後の工程を確認してください。</p>}
-      {p.state.key==='held'&&<p className="notice">作業は保留中です。下の記録で最後に確認できた工程を確認してください。</p>}
-      {p.publication&&<div className="notice"><p>独立検収には合格しました。{p.publication.state==='not-delivered'?'納品処理に失敗し、成果物は提供されていません。':'納品の成立を確認できません。成果物はまだ提供されていません。'}</p>{p.publication.reason&&<p>確認した段階：{({deadline:'納品前に期限到来','file-write':'納品ファイルの作成',integrity:'納品の整合確認',commit:'納品記録の確定'})[p.publication.reason]}</p>}<p>ローカル枠：{p.publication.localSlot==='free'?'空き':p.publication.localSlot==='held-by-this-attempt'?'対象試行が保持':'使用中'}。外部精算は未評価です。</p><a href="#system">再送せず、システムで影響と保守を確認</a></div>}<ExecutionBoundary value={p.executionBoundary}/><Progress progress={p.progress} records={recordsFor(p)}/></article>)}</>}
-    {tab===4&&!cap?.workspaceRequest&&<><h2>成果物</h2>{!visiblePlans.some(p=>p.deliveries.length)&&<p>公開された納品はありません。</p>}{visiblePlans.flatMap(p=>p.deliveries.map(x=>{const key=x.id+':'+x.digest, viewAttempt=store.specSession.viewAttempts.get(key), route=`projects/${x.id}/delivery`, accessible=x.href===`/api/${route}`;
+      {p.state.key==='held-deadline'&&<p className="run-hold">作業期限を過ぎたため保留になりました。下の記録で最後の工程を確認してください。</p>}
+      {p.state.key==='held'&&<p className="run-hold">下の記録で最後に確認できた工程を確認してください。</p>}
+      {p.publication&&<div className="notice"><StatusBadge state={p.publication.state==='not-delivered'?'undelivered':'unconfirmed'}/><p>独立検収には合格しました。{p.publication.state==='not-delivered'?'納品処理に失敗し、成果物は提供されていません。':'納品の成立を確認できません。成果物はまだ提供されていません。'}</p>{p.publication.reason&&<p>確認した段階：{({deadline:'納品前に期限到来','file-write':'納品ファイルの作成',integrity:'納品の整合確認',commit:'納品記録の確定'})[p.publication.reason]}</p>}<p>ローカル枠：{p.publication.localSlot==='free'?'空き':p.publication.localSlot==='held-by-this-attempt'?'対象試行が保持':'使用中'}。外部精算は未評価です。</p><a href="#system">再送せず、システムで影響と保守を確認</a></div>}<ExecutionBoundary value={p.executionBoundary}/><Progress progress={p.progress} records={recordsFor(p)}/></article>)}</>}
+    {tab===4&&!cap?.workspaceRequest&&<><h2>成果物 {(!planId||visiblePlans.length>0)&&<DeliveryTotal count={deliveryCount}/>}</h2>{deliveryCount===0&&<p>公開された納品はありません。</p>}{visiblePlans.flatMap(p=>p.deliveries.map(x=>{const key=x.id+':'+x.digest, viewAttempt=store.specSession.viewAttempts.get(key), route=`projects/${x.id}/delivery`, accessible=x.href===`/api/${route}`;
       return <article className="line" key={key}><h3>計画 {p.id.slice(-10)} からの納品</h3><p>納品時刻：{format(x.recordedAt)}</p><p>閲覧：{x.viewedAt?format(x.viewedAt):'記録なし'} ／ 内容の確認：{x.confirmedAt?format(x.confirmedAt):'記録なし'}</p>
       {payload?.key===key&&accessible?<><button type="button" aria-expanded="true" onClick={()=>File(null)}>成果物を閉じる</button>
         <ViewedDelivery data={payload.data} scope={payload.scope} request={d.id} plan={p.id} item={x} attempts={store.specSession.viewAttempts} {...{act,reload}} busy={store.busy}/></>:accessible&&<button aria-expanded="false" disabled={store.busy} onClick={e=>{

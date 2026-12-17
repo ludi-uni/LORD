@@ -52,3 +52,6 @@ lord-instance.lock
 *-evidence.txt
 *-source-manifest.txt
 /g6a/g7r*.txt
+
+# Local development planning
+/.planning/

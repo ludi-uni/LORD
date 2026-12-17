@@ -65,7 +65,7 @@ export function migrateProjectWorkspace(db) {
   }
 }
 
-export function projectWorkspace(c,consultation) {
+export function projectWorkspace(c,consultation,{orchestration=null}={}) {
   if (!consultation || !projectWorkspaceReady(c.db)) return null;
   const goals=createGoalStore(c.db,{persistence:true});
   const one=(sql,...args)=>c.db.prepare(sql).get(...args);
@@ -250,7 +250,20 @@ export function projectWorkspace(c,consultation) {
         EXISTS(SELECT 1 FROM orch_runs r WHERE r.id=i.j AND r.project=?) OR
         EXISTS(SELECT 1 FROM normal_workspace_requests n JOIN project_workspace_requests w ON w.request_id=n.request
           WHERE n.job=i.j AND w.project_id=? AND NOT EXISTS(SELECT 1 FROM orch_runs other WHERE other.id=i.j)))
-      ORDER BY i.j LIMIT 100`,projectId,projectId).map(row=>({...row,title:'納品・検収記録 '+row.id}));
+      ORDER BY i.j LIMIT 100`,projectId,projectId).map(row=>({...row,title:'納品・検収記録 '+row.id,
+        deliveryConfirmed:row.state==='delivered'&&hasReceipt(row)}));
+    if(orchestration){
+      for(const row of all(`SELECT r.id,i.digest,j.state FROM orch_runs r JOIN jobs j USING(id)
+        JOIN inbox i ON i.j=r.id AND i.kind='goal-delivery'
+        WHERE r.project=? AND j.state='completed' ORDER BY r.created DESC LIMIT 100`,projectId)){
+        const check=orchestration.view(row.id).acceptance;
+        if(check?.delivered===true&&check.record?.digest===row.digest){
+          artifacts.push({...row,title:'独立検収・納品記録 '+row.id,deliveryConfirmed:hasReceipt(row)});
+        }
+      }
+    }
+    // Review records and accepted task outputs below are not Inbox deliveries.
+    const visibleDeliveryCount=artifacts.filter(item=>item.deliveryConfirmed).length;
     const hasReviews=one("SELECT 1 FROM sqlite_schema WHERE name='orch_goal_runs' AND type='table'");
     if (hasReviews) {
       for (const row of all(`SELECT g.run AS id,g.review,g.state FROM orch_goal_runs g JOIN orch_runs r ON r.id=g.run
@@ -268,7 +281,10 @@ export function projectWorkspace(c,consultation) {
           digest:digest(row.review),kind:'review',counts});
       }
     }
-    return {goals:visibleGoals,runs,artifacts};
+    return {goals:visibleGoals,runs,artifacts,visibleDeliveryCount};
+  }
+  function hasReceipt(row){
+    return typeof row.digest==='string'&&row.digest.trim().length>0;
   }
   function references({decisions,specifications,goals,runs,artifacts}) {
     const ref=(kind,id,revision,status,title,value)=>{

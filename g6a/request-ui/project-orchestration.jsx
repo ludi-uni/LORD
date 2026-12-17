@@ -1,13 +1,20 @@
-import {matchesProjectRun} from './project-run-route.mjs';
+import {focusPendingProjectRun,matchesProjectRun} from './project-run-route.mjs';
+import {goalOutcome} from './goal-outcome.mjs';
+import {goalReadMode} from '../goal-read-mode.mjs';
+import {HeldStatus,StatusBadge} from './delivery-status.jsx';
+import {CapabilityPreflight} from './capability-preflight.jsx';
 import {assignmentChanged} from '../route-assignment.mjs';
 import {reviewRouting} from './project-settings.mjs';
 import {pollProjectRuns,projectDraft,writableProjectRole} from './project-session.mjs';
-import {projectStartBlock,projectStartGuidance,validRunDeadline,watchRunDeadline} from './orchestration-status.mjs';
+import {holdGuidance,projectStartBlock,projectStartGuidance,validRunDeadline,watchRunDeadline} from './orchestration-status.mjs';
+import {workflowRecommendation} from './workflow-recommendation.mjs';
 import React,{useEffect,useLayoutEffect,useRef,useState,useSyncExternalStore} from 'react';
 import {createPortal} from 'react-dom';
 import {ProjectWorkspace} from './project-workspace.jsx';
 import {ProjectDirectory,useProjectOrder} from './project-directory.jsx';
 import {ExpiryCountdown} from './expiry-countdown.jsx';
+import {ProjectSpending,ProjectSpendingSummary} from './project-spending.jsx';
+import {spendingRequest} from './project-spending-form.mjs';
 
 const classifications={oss:'OSS（公開可能）',closed:'クローズドソース（非公開）'};
 const states={draft:'承認待ち',running:'実行中',held:'保留',completed:'完了',waiting:'未開始',reserved:'準備中',sending:'送信中',verified:'応答取得済み',collected:'応答取得後に停止',rejected:'送信前に停止',unknown:'結果未確定'};
@@ -735,22 +742,78 @@ function stageTitle(run,stage){
   return run.goalMode&&stage.role!=='planner'?`第${(stage.iteration??0)+1}周 · ${label}`:label;
 }
 
+function GoalReconciliation({outcome,children}){
+  const {delivery,checkParts}=outcome;
+  return <section className="goal-reconciliation" aria-label="検収と納品" data-status={delivery.state}>
+    <div role="status" aria-atomic="true">
+      <div className="reconciliation-heading"><h3>検収と納品</h3><StatusBadge state={delivery.state}/></div>
+      <dl className="reconciliation-counts">
+        <div><dt>Inbox 納品</dt><dd>{delivery.count===null?'件数不明':<><b>{delivery.count}</b>件</>}</dd></div>
+        <div><dt>独立検査</dt><dd className="check-tally" aria-label={outcome.checkSummary||undefined}>
+          {checkParts.length?checkParts.map((part,i)=><span key={part} data-attention={i>0}>{part}</span>):
+            delivery.state==='unconfirmed'?'確認不能':'未検査'}
+        </dd></div>
+      </dl>
+      <p>{delivery.detail}</p>
+    </div>
+    {outcome.next&&<p>次の操作　{outcome.next}</p>}
+    {children}
+  </section>;
+}
+
 function ExecutionSummary({run}){
   if(!run.executionWindowMs&&!run.goalMode)return null;
   const progress=run.goalProgress;
+  const outcome=goalOutcome(run),record=run.acceptance?.record;
   const criteria=array(progress?.criteria);
   const labels={verified:'達成',unmet:'未達',unverifiable:'確認不能'};
   const draft=run.state==='draft';
-  return <section className="notice"><h3>{run.goalMode?'ゴールまで進める':'実行期限'}</h3>
+  const checks=run.goalMode&&run.acceptance&&<ul>{outcome.checks.map(c=>
+    <li key={c.id}>{!draft&&<strong data-attention={c.needsAttention}>{c.label}　</strong>}{c.description} <code>{c.id}</code></li>
+  )}</ul>;
+  const reconcile=!draft&&run.goalMode&&!!run.acceptance;
+  const recommendation=draft?workflowRecommendation(run):null;
+  const reading=goalReadMode(run.acceptance?.contextMode);
+  return <>
+    {reconcile&&<GoalReconciliation outcome={outcome}>{checks}</GoalReconciliation>}
+    <section className="notice"><h3>{run.goalMode?'ゴールまで進める':'実行期限'}</h3>
     {draft?<p>承認後は最長24時間実行できます。完了・停止時に、この依頼の実行許可は失効します。</p>:
       run.state==='running'&&run.executionExpiresAt?<p>実行期限：{new Date(run.executionExpiresAt).toLocaleString('ja-JP')}</p>:<p>実行許可は終了しました。</p>}
+    <ProjectSpendingSummary run={run}/>
+    {draft&&<CapabilityPreflight report={run.capabilityPreflight}/>}
+    {recommendation&&<p className="muted" role="status">工程の目安　<strong>{recommendation.label}</strong>　{recommendation.reason} 実行設定は変わりません。</p>}
     {run.goalMode&&<>
-      <p>{draft?'同じ担当・権限で、未達の条件を再実装・再レビューします。前回の返答とレビュー指摘も各担当に共有されます。':run.task}</p>
+      <p>{draft?'同じ担当・権限で、未達の条件を再実装・再レビューします。直近のレビュー指摘が担当者に共有されます。':run.task}</p>
       {run.goalLimits&&<p>最大{run.goalLimits.maxRounds}周・担当の呼び出し合計{run.goalLimits.maxCalls}回。各回で接続先の利用枠を使います。</p>}
       {!draft&&progress&&<p>レビュー完了 {progress.iteration??0}周 ／ 担当の呼び出し {progress.calls??0}回</p>}
+      {outcome.target&&<p>{outcome.target}</p>}
+      {reconcile&&criteria.length>0&&<h4>レビュー担当の判定</h4>}
       {criteria.length>0&&<ul>{criteria.map(c=><li key={c.id}><strong>{labels[c.status]??'未判定'}</strong>　{c.description}{c.cause&&<small>（{c.cause}）</small>}</li>)}</ul>}
+      {!reconcile&&outcome.status&&<p role="status"><strong>{outcome.status}</strong></p>}
+      {!reconcile&&outcome.next&&<p>次の操作　{outcome.next}</p>}
+      {run.acceptance&&<section aria-label="独立検収">
+        <h4>{run.acceptance.version===2?'レビュー前の独立検査':'独立検収の条件'}</h4>
+        {run.acceptance.promptStyle==='scoped-v1'&&<p>工程別の指示を使用します。各担当に必要な条件と直近の関連する返答を渡します。</p>}
+        {run.acceptance.editMode==='diff-v1'&&<p>差分編集を使用します。実装担当がファイルを最後まで読み、LORD が読み取った版と一致する場合だけ置換や末尾への追記を適用します。</p>}
+        {run.acceptance.contextMode==='focused-v1'&&<p>承認したファイルの本文を自動で読み取ります。実装担当には1ファイルずつ、レビュー担当には入力上限に収まる場合にまとめて渡します。必要に応じて再読できます。</p>}
+        {reading.windowed&&<p>承認したファイルを実装時は1件ずつ、レビュー時は入力上限に収まればまとめて読み取ります。読み取った長い本文は次の送信から順に省き、必要な箇所を再読できます。</p>}
+        {reading.pairReviewPages&&<p>{reading.pairWorkerPages?'実装と独立レビュー':'独立レビュー'}で分けて読む場合は、同じファイルの連続した最大2ページをまとめて送ります。上限を超える場合は1ページずつ送ります。</p>}
+        <p>更新・検査の対象　{run.acceptance.paths.join('、')}</p>
+        {draft&&checks}
+        <details><summary>対象の版と変更記録</summary>
+          <p>基点　<code>{run.acceptance.baselineDigest}</code></p>
+          <p>検査の版　<code>{run.acceptance.planDigest}</code></p>
+          {record&&<>
+            <p>検査した候補　<code>{record.candidateDigest}</code></p>
+            <p>検査証拠　<code>{record.evidenceDigest}</code></p>
+            {record.version===2&&record.reviewDigest&&<p>照合したレビュー　<code>{record.reviewDigest}</code></p>}
+            <ul>{record.changes.map(change=><li key={change.path}>{change.path}　<code>{change.before.slice(0,12)} → {change.after.slice(0,12)}</code></li>)}</ul>
+          </>}
+        </details>
+      </section>}
     </>}
-  </section>;
+    </section>
+  </>;
 }
 
 function RunConsultation({run,awaitingStatus}){
@@ -762,8 +825,8 @@ function RunConsultation({run,awaitingStatus}){
   const current=!awaitingStatus&&run.state==='running'&&active.length===1?active[0]:null;
   const responseId=index=>`run-${run.id}-response-${index}`;
   return <>
-    <p role="status"><strong>{awaitingStatus?'承認済み・実行状況を確認中':states[run.state]??'状態未記録'}</strong></p>
-    {run.reason&&<p className="notice" role="status">{visibleRunReason(run)}</p>}
+    {run.state!=='held'&&<p role="status"><strong>{awaitingStatus?'承認済み・実行状況を確認中':states[run.state]??'状態未記録'}</strong></p>}
+    {run.state!=='held'&&run.reason&&<p className="notice" role="status">{visibleRunReason(run)}</p>}
     <ExecutionSummary run={run}/>
     <h3>各担当の返答</h3>
     {stages.length===0?<p>工程の記録はありません。</p>:<ol className="consult-stages" aria-label="工程一覧">
@@ -859,6 +922,7 @@ function RunDetail({run,projectId,onChanged,busy,connections,headingRef,startBlo
   const block=approving?{text:'承認を送信中…'}:startBlock?{text:startBlock,label:'状態を再取得',act:refreshStatus}:unready?{text:unreadyText,label:'接続先の設定と送信許可を開く',act:openConnectionSettings}:protectedNormalDraft&&!normalPermissionValid?{text:'通常実行の権限設定が現在のプロジェクト構成と一致しません。設定を有効にした後、新しい依頼を作ってください。'}:typeof run.digest!=='string'?{text:'依頼の情報を読み込めませんでした。',label:'実行詳細を再取得',act:onChanged}:busy?{text:'現在の作業が終わるまでお待ちください。'}:null;
   const awaitingStatus=acknowledged&&run.state==='draft';
   const draft=run.state==='draft'&&!acknowledged;
+  const hold=holdGuidance(run);
   const plannerEdit=run.normalPermissionId&&run.stages?.find(stage=>stage.role==='planner')?.permission?.operations?.includes('LORD経由のファイル作成・編集');
   const savedPlan=array(run.fileOperations).find(op=>op.role==='planner'&&op.action==='planner-record-created');
   const view=viewOverride??(draft?'detail':'consult');
@@ -884,11 +948,16 @@ function RunDetail({run,projectId,onChanged,busy,connections,headingRef,startBlo
     </section>}
     {draft&&plannerEdit&&<p className="notice">承認すると計画担当が対象フォルダ内のファイルを作成・更新できます。計画書の保存先：<code>{`docs/lord-plans/${run.id}.md`}</code></p>}
     {!draft&&<RunDisplayTabs tabBase={tabBase} view={view} onSelect={setViewOverride}/>}
+    {run.state==='held'&&<div className="run-hold" role="status">
+      <HeldStatus run={run}/>
+      {run.reason&&<p>{visibleRunReason(run)}</p>}
+      {hold&&!run.goalMode&&<p>次の操作　{hold.next}</p>}
+    </div>}
     {!draft&&<div id={`${tabBase}-consultation-panel`} role="tabpanel" aria-labelledby={`${tabBase}-consultation`} hidden={view!=='consult'}>
       {view==='consult'&&<>{changeIndex>=0&&<p><button type="button" onClick={()=>{showChanges.current=true;setViewOverride('detail');}}>変更したファイルを見る</button></p>}<RunConsultation run={run} awaitingStatus={awaitingStatus}/></>}
     </div>}
     <div id={`${tabBase}-detail-panel`} role={draft?undefined:'tabpanel'} aria-labelledby={draft?undefined:`${tabBase}-detail`} hidden={view!=='detail'}>
-    {view==='detail'&&<><ExecutionSummary run={run}/>{draft&&<section className="notice" aria-label="承認の状態"><p role="status"><strong>{!hasStagePermissions?'以前の形式で作られた依頼です。本文をコピーして、工程ごとの権限を確認してください。':expired?(validDue?'承認の受付期限が切れました。':'承認の受付期限を確認できません。'):block?block.text:'次の承認で、表示した送信先による実行を開始します。'}</strong></p>{hasStagePermissions&&!expired&&block?.act&&<p><button type="button" onClick={()=>void block.act()}>{block.label}</button></p>}{validDue&&<p>受付期限：{new Date(run.due).toLocaleString('ja-JP')} <ExpiryCountdown due={run.due}/></p>}</section>}<p><strong>{awaitingStatus?'承認済み・実行状況を確認中':states[run.state]??run.state}</strong> ／ {classifications[run.classification]} ／ 作成：{Number.isSafeInteger(run.createdAt)?new Date(run.createdAt).toLocaleString('ja-JP'):'時刻未記録'}</p>{run.reason&&<p role="status" className="notice">{visibleRunReason(run)}</p>}{normalPermissionValid&&<section className="notice"><h3>通常プロジェクトの実行</h3><p>LORDが作成した専用作業領域を使います。各工程の送信先、共有内容、操作権限は下の一覧のとおりです。この実行も承認後に開始します。</p></section>}{run.qualification&&<section className="notice"><h3>1件限定の権限テスト</h3><p>計画と実装指示は本文のみ。実装は <code>{run.qualification.file}</code> の新規作成1回、レビューは作成内容の読み取り1回に制限されます。CLI呼び出しの上限は合計6回です。</p>{draft&&<p>{run.qualificationEligible?'管理者の期限付き許可があります。承認するとこの1件で消費します。':'開始には管理PCでこの依頼専用の許可が必要です。'}</p>}</section>}<h3>依頼本文</h3><pre>{run.task}</pre>
+    {view==='detail'&&<><ExecutionSummary run={run}/>{draft&&<section className="notice" aria-label="承認の状態"><p role="status"><strong>{!hasStagePermissions?'以前の形式で作られた依頼です。本文をコピーして、工程ごとの権限を確認してください。':expired?(validDue?'承認の受付期限が切れました。':'承認の受付期限を確認できません。'):block?block.text:'次の承認で、表示した送信先による実行を開始します。'}</strong></p>{hasStagePermissions&&!expired&&block?.act&&<p><button type="button" onClick={()=>void block.act()}>{block.label}</button></p>}{validDue&&<p>受付期限：{new Date(run.due).toLocaleString('ja-JP')} <ExpiryCountdown due={run.due}/></p>}</section>}<p><strong>{awaitingStatus?'承認済み・実行状況を確認中':states[run.state]??run.state}</strong> ／ {classifications[run.classification]} ／ 作成：{Number.isSafeInteger(run.createdAt)?new Date(run.createdAt).toLocaleString('ja-JP'):'時刻未記録'}</p>{run.state!=='held'&&run.reason&&<p role="status" className="notice">{visibleRunReason(run)}</p>}{normalPermissionValid&&<section className="notice"><h3>通常プロジェクトの実行</h3><p>AI の処理用フォルダと、LORD が操作する対象フォルダは別です。各工程の送信先、共有内容、操作権限は下の一覧のとおりです。この実行も承認後に開始します。</p></section>}{run.qualification&&<section className="notice"><h3>1件限定の権限テスト</h3><p>計画と実装指示は本文のみ。実装は <code>{run.qualification.file}</code> の新規作成1回、レビューは作成内容の読み取り1回に制限されます。CLI呼び出しの上限は合計6回です。</p>{draft&&<p>{run.qualificationEligible?'管理者の期限付き許可があります。承認するとこの1件で消費します。':'開始には管理PCでこの依頼専用の許可が必要です。'}</p>}</section>}<h3>依頼本文</h3><pre>{run.task}</pre>
     <details><summary>実行ID</summary><code>{run.id}</code></details>
     <h3>{draft?'送信先と共有する内容':'工程の結果'}</h3><ol className="run-stages">{array(run.stages).map((stage,index)=><li key={index}><strong>{stageTitle(run,stage)}</strong>：{stage.label}（{stage.destination}／{stage.kind}／{stage.billing}）<p className="muted">モデル：{stage.model??'接続先の既定'}{!draft&&` ／ 状態：${stageStateText(stage)}`}</p><StagePermission stage={stage} stages={run.stages} index={index} run={run}/>{typeof stage.output==='string'&&<details open={run.state==='completed'}><summary>出力を表示</summary><pre>{stage.output}</pre></details>}</li>)}</ol>
     {run.folder&&!run.qualification&&<section className="notice"><h3>対象フォルダ</h3><p><code>{run.folder.root}/{run.folder.path}</code></p><p>{run.folderAccess==='read'?'今回の上限：各工程で読み取りまで。':'工程ごとの書き込み許可は、下の各担当の「フォルダ操作」で確認してください。'}</p></section>}
@@ -937,7 +1006,7 @@ function RunHistory({runs,selected,choose,returnId,onReturned}){
       const state=run.state==='draft'&&validRunDeadline(run.due)&&run.due<=Date.now()?'期限切れ':states[run.state]??run.state;
       const date=Number.isSafeInteger(run.createdAt)?new Date(run.createdAt).toLocaleString('ja-JP'):'時刻未記録';
       return <li key={run.id}><button type="button" data-run={run.id} aria-current={selected===run.id?'true':undefined} onClick={()=>choose(run.id)}>
-        <strong>{run.taskPreview||'実行 '+run.id.slice(-8)}</strong><small>{state} · {date} · {run.id.slice(-8)}</small>
+        <strong>{run.taskPreview||'実行 '+run.id.slice(-8)}</strong><small>{run.state==='held'?<HeldStatus run={run}/>:state} · {date} · {run.id.slice(-8)}</small>
       </button></li>;
     })}</ul>
     {limit>=runs.length&&limit>5&&<button type="button" onClick={()=>{focusId.current=runs[0].id;setLimit(5);}}>最新5件に戻す</button>}
@@ -1091,28 +1160,31 @@ function ProjectRuns({project,goalLimits,targetRunId,system,session,connections,
     });
   },()=>setDetailPending(!!selected));
   const [historyOrigin,setHistoryOrigin]=useState(null),[returnId,setReturnId]=useState(null);
-  const headingRef=useRef(null),pendingFocus=useRef(targetRunId??null);
+  const headingRef=useRef(null),runPanelRef=useRef(null);
+  const pendingFocus=useRef(targetRunId?{id:targetRunId,align:true}:null);
   function refreshSelectedDetail(focus=true){
-    pendingFocus.current=focus?selected:null;
+    pendingFocus.current=focus&&selected?{id:selected,align:false}:null;
     rereadList();rereadDetail();
   }
   function returnToHistory(){
     pendingFocus.current=null;
     setReturnId(historyOrigin);setHistoryOrigin(null);setSelected(null);setDetail(null);setDetailError('');setError(null);
   }
-  useEffect(()=>{
-    if(detail&&detail.id===pendingFocus.current){
-      pendingFocus.current=null;
-      headingRef.current?.focus();
-    }
+  useLayoutEffect(()=>{
+    focusPendingProjectRun(pendingFocus,detail?.id,headingRef.current,runPanelRef.current);
   },[detail]);
-  const choose=(id,fromHistory=false)=>{setReturnId(null);setHistoryOrigin(fromHistory?id:null);pendingFocus.current=id;setError(null);setDetailError('');setDetailPending(true);setDetail(null);setSelected(id);if(id===selected)rereadDetail();};
-  const create=async event=>{event.preventDefault();setError(null);if(!task.trim())return setError('実行する内容を入力してください。');if(taskBytes>6000)return setError('本文を6000バイト以内に短くしてください。');setCreating(true);try{const value=await request(`orchestration/projects/${encodeURIComponent(project.id)}/runs`,{body:{task:task.trim(),...(cleanupSelection?{cleanupSelection}:{}),...(goalMode?{goalMode:true,...(callOptions.length?{goalMaxCalls:selectedMaxCalls}:{})}:{}),expectedFolderBinding:binding,expectedPermissionGeneration:project.permissionGeneration??0,...(folderTrusted?{folderAccess,stageAccess,...(hasFileActions?{stageFileActions}:{})}:{})}});if(typeof value?.id!=='string')throw Error('作成結果を確認できませんでした。');session.clearTextIfCurrent(project.id,draft,projectDraft(undefined,project));setCleanupDraft(null);rereadList();choose(value.id);}catch(cause){setError(cause.message);if(cause.status===409)onRefreshProject();}finally{setCreating(false);}};
-  const runPanel=<>{error&&<p className="notice" role="status">{error}</p>}{listError&&<p role="status" className="notice">実行履歴を更新できませんでした。{listError} <button onClick={rereadList}>履歴を再取得</button></p>}{selected&&detailError&&<p role="status" className="notice">実行詳細を更新できませんでした。{detail&&'前回取得した記録を表示しています。'}{detailError} <button onClick={refreshSelectedDetail}>実行詳細を再取得</button></p>}{historyOrigin&&selected===historyOrigin&&<button type="button" className="return-list" onClick={returnToHistory}>‹ 実行履歴に戻る</button>}<RunDetail projectId={project.id} onReuse={reuse} hasInput={task.length>0} startBlock={projectStartBlock(system,{qualificationEligible:detail?.id===selected&&(detail?.qualificationEligible===true||(typeof project.normalPermissionId==='string'&&project.normalPermissionId.length>0&&detail?.normalPermissionEligible===true&&detail?.normalPermissionId===project.normalPermissionId))})} refreshStatus={refreshStatus} headingRef={headingRef} connections={connections} normalPermissionId={project.normalPermissionId} normalPermissionReady={normalPermissionsReady&&project.normalWorkspaceReady===true} key={selected} run={detail?.id===selected?detail:null} busy={busy||detailPending||!!detailError} onChanged={refreshSelectedDetail}/></>;
+  const choose=(id,fromHistory=false)=>{
+    pendingFocus.current={id,align:fromHistory};
+    setReturnId(null);setHistoryOrigin(fromHistory?id:null);setError(null);setDetailError('');
+    setDetailPending(true);setDetail(null);setSelected(id);if(id===selected)rereadDetail();
+  };
+  const create=async event=>{event.preventDefault();setError(null);if(!task.trim())return setError('実行する内容を入力してください。');if(taskBytes>6000)return setError('本文を6000バイト以内に短くしてください。');setCreating(true);try{const value=await request(`orchestration/projects/${encodeURIComponent(project.id)}/runs`,{body:{task:task.trim(),...spendingRequest(draft,project,connections),...(cleanupSelection?{cleanupSelection}:{}),...(goalMode?{goalMode:true,...(callOptions.length?{goalMaxCalls:selectedMaxCalls}:{})}:{}),expectedFolderBinding:binding,expectedPermissionGeneration:project.permissionGeneration??0,...(folderTrusted?{folderAccess,stageAccess,...(hasFileActions?{stageFileActions}:{})}:{})}});if(typeof value?.id!=='string')throw Error('作成結果を確認できませんでした。');session.clearTextIfCurrent(project.id,draft,projectDraft(undefined,project));setCleanupDraft(null);rereadList();choose(value.id);}catch(cause){setError(cause.message);if(cause.status===409)onRefreshProject();}finally{setCreating(false);}};
+  const runPanel=<div ref={runPanelRef}>{error&&<p className="notice" role="status">{error}</p>}{listError&&<p role="status" className="notice">実行履歴を更新できませんでした。{listError} <button onClick={rereadList}>履歴を再取得</button></p>}{selected&&detailError&&<p role="status" className="notice">実行詳細を更新できませんでした。{detail&&'前回取得した記録を表示しています。'}{detailError} <button onClick={refreshSelectedDetail}>実行詳細を再取得</button></p>}{historyOrigin&&selected===historyOrigin&&<button type="button" className="return-list" onClick={returnToHistory}>‹ 実行履歴に戻る</button>}<RunDetail projectId={project.id} onReuse={reuse} hasInput={task.length>0} startBlock={projectStartBlock(system,{qualificationEligible:detail?.id===selected&&(detail?.qualificationEligible===true||(typeof project.normalPermissionId==='string'&&project.normalPermissionId.length>0&&detail?.normalPermissionEligible===true&&detail?.normalPermissionId===project.normalPermissionId))})} refreshStatus={refreshStatus} headingRef={headingRef} connections={connections} normalPermissionId={project.normalPermissionId} normalPermissionReady={normalPermissionsReady&&project.normalWorkspaceReady===true} key={selected} run={detail?.id===selected?detail:null} busy={busy||detailPending||!!detailError} onChanged={refreshSelectedDetail}/></div>;
   if(targetRunId)return <>{!detail&&!detailError&&<p role="status">実行を読み込み中…</p>}{runPanel}</>;
   return <>
     <form className="panel start" onSubmit={create}><h2>依頼本文</h2>{canLoop&&<label className="check"><input type="checkbox" checked={goalMode} onChange={event=>session.update(project.id,{...draft,goalMode:event.target.checked})}/>ゴールまで進める</label>}
     {goalMode&&callOptions.length>0&&<label>この依頼の呼び出し上限<select value={selectedMaxCalls} onChange={event=>session.update(project.id,{...draft,goalMaxCalls:Number(event.target.value)})}>{callOptions.map(count=><option key={count} value={count}>{count}回</option>)}</select></label>}
+    {(normalEnabled||draft?.fundingMode==='included-only')&&<ProjectSpending project={project} connections={connections} value={draft} onChange={value=>session.update(project.id,{...draft,...value,binding,stageAccess})}/>}
     {goalMode&&<p className="muted">未達の項目を再実装・再レビューします。最長24時間、最大{goalLimits.maxRounds}周です。各回で接続先の利用枠を使います。判断が必要なときや、同じ原因で3回進展しないときは停止します。</p>}{folderNotice&&<p role="status">{folderNotice}</p>}{composeGuidance&&<div className="notice" role="status"><p>{composeGuidance.message} 承認内容は先に作成できます。</p>{composeGuidance.target?<button type="button" onClick={()=>openSetting(composeGuidance.target)}>{composeGuidance.target==='models'?'担当・モデル設定を開く':'通常実行の許可を開く'}</button>:<><a href="#system" target="_blank" rel="noopener noreferrer">システム管理を別のタブで確認</a> <button type="button" onClick={refreshStatus}>状態を再取得</button></>}</div>}<p>次の画面で内容を確認します。送信は承認後です。</p><label>実行したい内容<textarea ref={inputRef} value={task} onChange={event=>setTask(event.target.value)} /></label><p className="muted">{taskBytes} / 6000 バイト（UTF-8、前後の空白を除く）</p>{folderTrusted&&<fieldset><legend>フォルダへのアクセス上限</legend><label className="check"><input type="radio" name="folder-access" checked={folderAccess==='edit'} onChange={()=>setFolderAccess('edit')}/>{plannerCanEdit?'計画・実装の書き込みを選択可':'実装の書き込みを選択可'}</label><label className="check"><input type="radio" name="folder-access" checked={folderAccess==='read'} onChange={()=>setFolderAccess('read')}/>全工程を読み取りまでに制限</label><div className="stage-access"><h3>工程ごとのフォルダ権限</h3>{stageRoles.map(role=>{const allowed=folderAccess==='edit'?(writableProjectRole(role,plannerCanEdit)?['none','read','edit']:['none','read']):['none','read'];return <label key={role}>{roleLabel(role)}<select aria-label={`${roleLabel(role)}のフォルダ権限`} value={stageAccess[role]} onChange={event=>setStageAccess(role,event.target.value)}><option value="none">渡さない</option><option value="read">読み取り</option>{allowed.includes('edit')&&<option value="edit">読み取り・作成・更新</option>}</select></label>;})}</div>
       {plannerCanEdit&&['planner','worker'].some(role=>stageAccess[role]==='edit')&&<details><summary>移動・改名・削除の許可{hasFileActions?'（選択あり）':''}</summary>
         <p>選んだ操作を、承認後に対象フォルダ内のファイル・フォルダに実行できます。</p>
