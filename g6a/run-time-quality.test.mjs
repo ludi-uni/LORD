@@ -38,23 +38,23 @@ test('additional generated cases',async()=>{
 `;
 const missed=['valid-with-fallback','empty-string','omitted','infinite'];
 const io=tree=>({read:path=>({path,content:tree[path],digest:sha256(tree[path])})});
-function fixture(t){
+function fixture(t,source=original){
   const root=mkdtempSync(join(tmpdir(),'lord-quality-'));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const ownerRoot=join(root,'objects'),workspaceRoot=join(root,'checks');
   mkdirSync(ownerRoot);mkdirSync(workspaceRoot);
   const store=createTreeStore({ownerRoot,workspaceRoot,profile:{maxFiles:12,maxEntries:32,maxBytes:4194304,maxFileBytes:1048576}});
-  const baseline=manifest(Object.entries(original).map(([path,content])=>{
+  const baseline=manifest(Object.entries(source).map(([path,content])=>{
     const bytes=Buffer.from(content);return {path,mode:'100644',size:bytes.length,sha256:store.put(bytes)};
   }),store.limits);
   const options={projectId:'times',folderBinding:'bound',task:'日時の処理と追加テストを検査する。',baseline,store};
   const policy=projectRunTimeAcceptance(options);
   const spec={projectId:options.projectId,folder:{bindingId:options.folderBinding},task:options.task,goalMode:true,
     stageAccess:{planner:'none',instructor:'none',worker:'edit',reviewer:'read'}};
-  spec.acceptance=policy.prepare(spec,io(original));
+  spec.acceptance=policy.prepare(spec,io(source));
   let n=0;
-  async function verify(append,body=correct,tests=original[specFile]){
-    const tree={[specFile]:tests+append,[helper]:original[helper]+body};
+  async function verify(append,body=correct,tests=source[specFile]){
+    const tree={[specFile]:tests+append,[helper]:source[helper]+body};
     const record=await policy.verify({spec,files:io(tree),attempt:'case-'+(++n),approval:'approved',iteration:n,
       deadline:Date.now()+50000,isActive:()=>true});
     assert.ok(policy.intact(record));policy.confirm(io(tree),record);
@@ -123,6 +123,71 @@ test('only the first implementation round gets separate input and fallback guida
 });
 
 const docker={skip:process.env.LORD_RUNNER_DOCKER_TEST!=='1',timeout:150000};
+test('nested assertions count once even when multiple parents report subtestsFailed',docker,async t=>{
+  const {verify}=fixture(t);
+  const nested=`
+test('generated cases',async t=>{
+  const {formatRunTime:fmt}=await import('./request-ui/expiry-time.mjs');
+  await t.test('valid with fallback',()=>assert.equal(fmt(1,'別の値'),new Date(1).toLocaleString('ja-JP')));
+  await t.test('invalid inputs',async t=>{
+    await t.test('empty',()=>assert.equal(fmt(''),'時刻未記録'));
+    await t.test('omitted',()=>assert.equal(fmt(),'時刻未記録'));
+    await t.test('infinite',()=>assert.equal(fmt(Infinity),'時刻未記録'));
+  });
+});
+`;
+  const full=await verify(weak+nested);
+  assert.deepEqual(full.runner.verdict.counts,quality.counts([]));
+  assert.equal(full.record.pass,true);
+  const partial=await verify(nested);
+  const hits=['valid','valid-with-fallback','empty-string','omitted','infinite','default-label'];
+  const remaining=quality.steps.filter(id=>!hits.includes(id));
+  assert.deepEqual(partial.runner.verdict.counts,quality.counts(remaining));
+  assert.deepEqual(partial.record.rows[0].failedChecks,remaining);
+});
+
+test('a failing child assertion cannot hide an exception, skip or todo in a sibling',docker,async t=>{
+  const {verify}=fixture(t);
+  for(const action of ["throw Error('not an assertion')",'child.skip()','child.todo()']){
+    const {record,runner}=await verify(weak+extra+`
+test('nested checks',async parent=>{
+  const {formatRunTime:fmt}=await import('./request-ui/expiry-time.mjs');
+  const expected=new Date(1).toLocaleString('ja-JP');
+  await parent.test('assertion',()=>assert.equal(fmt(1),expected));
+  await parent.test('other',child=>{if(fmt(1)!==expected){${action};}});
+});
+`);
+    assert.equal(record.pass,false,action);
+    assert.equal(runner.verdict.counts,null,action);
+    assert.equal(record.rows[0].failedChecks,undefined,action);
+  }
+});
+
+test('mutations affect only the exported target, not calls from a control helper',docker,async t=>{
+  const {verify}=fixture(t,{...original,[helper]:original[helper]+`
+export function withNote(value,note){
+  const label=formatRunTime(value,'');
+  return label?note.trim()+' '+label:'';
+}
+`});
+  const indirect=`
+test('formatted note',async()=>{
+  const {withNote}=await import('./request-ui/expiry-time.mjs');
+  assert.equal(withNote(null,null),'');
+  assert.equal(withNote(1,' ok '),'ok '+new Date(1).toLocaleString('ja-JP'));
+});
+`;
+  const full=await verify(weak+extra+indirect);
+  assert.deepEqual(full.runner.verdict.counts,quality.counts([]));
+  assert.equal(full.record.pass,true);
+  const onlyHelper=await verify(indirect);
+  assert.deepEqual(onlyHelper.runner.verdict.counts,quality.counts(quality.steps));
+  assert.equal(onlyHelper.record.pass,false);
+  const incorrect=await verify(indirect,"\nexport function formatRunTime(){return 'wrong';}");
+  assert.equal(incorrect.runner.verdict.counts,null);
+  assert.equal(incorrect.record.pass,false);
+});
+
 test('the correct version must pass and only the generated assertions can detect all fifteen faults',docker,async t=>{
   const {verify,policy}=fixture(t);
   const first=await verify(weak);
