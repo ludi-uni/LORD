@@ -9,7 +9,7 @@ import {goalAcceptance} from '../goal-acceptance.mjs';
 import {cases} from './p0-cases.mjs';
 
 // Closed catalog. Never build an executable profile from an API payload or a model reply.
-export function benchmarkAcceptance({id,root,projectId,folderBinding,backend,promptStyle,editMode,contextMode}){
+export function benchmarkAcceptance({id,root,projectId,folderBinding,backend,promptStyle,editMode,contextMode,finalReadPolicy,requiredChanges,repairReview,findingChecks}){
   const example=cases.find(item=>item.id===id);
   if(!example)throw Error('Unknown benchmark');
   const ownerRoot=join(root,'objects'),workspaceRoot=join(root,'checks');
@@ -39,6 +39,6 @@ export function benchmarkAcceptance({id,root,projectId,folderBinding,backend,pro
   });
   const runner=createRunner({registry:profiles,store,backend});
   const policy=goalAcceptance({projectId,folderBinding,task:example.request,baseline,checks,store,
-    profiles,runner,oracleStore:store,promptStyle,editMode,contextMode});
+    profiles,runner,oracleStore:store,promptStyle,editMode,contextMode,finalReadPolicy,requiredChanges,repairReview,findingChecks});
   return {policy,store};
 }

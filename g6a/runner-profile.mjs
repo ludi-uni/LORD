@@ -1,5 +1,5 @@
 import {check,digest,isDigest,safePath} from './tree-store-v2.mjs';
-import {inspectionByParser} from './inspection-checks.mjs';
+import {inspectionByParser,qualityParser,qualityReport} from './inspection-checks.mjs';
 
 export const phases=['prepare','test','build','static-check','acceptance'];
 export const layers=['common','toolchain','project'];
@@ -37,7 +37,7 @@ export function compileProfile(raw) {
   if(raw.prepare.cache!==null) check(validRef(raw.prepare.cache),'invalid-cache-ref');
   check(plain(raw.commands)&&Object.keys(raw.commands).length>0&&Object.keys(raw.commands).every(k=>phases.includes(k)),'invalid-phases');
   for(const [phase,c] of Object.entries(raw.commands)) {
-    exact(c,'argv setupArgv cwd limits parser minTests artifacts');
+    exact(c,c?.parser===qualityParser?'argv setupArgv cwd limits parser minTests artifacts inspectionSteps':'argv setupArgv cwd limits parser minTests artifacts');
     const argv=a=>Array.isArray(a)&&a.length>0&&a.length<=64&&a.every(x=>text(x))&&/^\/(?:[a-zA-Z0-9_.-]+\/)*[a-zA-Z0-9_.-]+$/.test(a[0]);
     check(argv(c.argv) && (argv(c.setupArgv)||(Array.isArray(c.setupArgv)&&c.setupArgv.length===0)),'invalid-argv',phase);
     check(c.cwd==='.'||safePath(c.cwd),'invalid-cwd',phase);
@@ -45,7 +45,7 @@ export function compileProfile(raw) {
     for(const [k,min,max] of [['wallMs',100,300000],['cpuMillis',100,4000],['memoryMiB',32,2048],['pids',8,256],['tmpMiB',1,512],['outMiB',1,64],['logBytes',1024,1024*1024]]) {
       check(integer(c.limits[k],min,max),'invalid-limit',k);
     }
-    const inspection=inspectionByParser(c.parser);
+    const inspection=c.parser===qualityParser?qualityReport(c.inspectionSteps):inspectionByParser(c.parser);
     if(inspection)
       check(phase==='test'&&c.minTests===inspection.steps.length,'invalid-parser',phase);
     else

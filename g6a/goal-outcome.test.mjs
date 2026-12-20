@@ -30,6 +30,54 @@ test('hold guidance separates a missing result from a rejected condition and pre
   assert.match(goalOutcome({...held,revoked:true}).next,/取り消/);
 });
 
+test('calibration and inspector errors never look like failed work or a delivered item',()=>{
+  const id='run-time-test-quality';
+  const acceptance={checks:[{id}],version:2,calibrationRequired:true,state:'pending',calibration:{state:'pending'}};
+  assert.match(goalOutcome({...run,state:'draft',acceptance}).status,/事前校正/);
+  const active=goalOutcome({...run,state:'running',acceptance});
+  assert.match(active.delivery.detail,/事前校正/);
+  assert.equal(active.checkSummary,'');
+  const held=calibration=>goalOutcome({...run,state:'held',acceptance:{...acceptance,state:'unconfirmed',calibration}});
+  const mismatch=held({state:'failed',category:'acceptance-plan'});
+  assert.equal(mismatch.delivery.count,0);
+  assert.match(mismatch.next,/検査器/);
+  assert.equal(mismatch.checks[0].label,'未検査');
+  assert.match(held({state:'failed',category:'environment'}).next,/検査環境/);
+  assert.match(held({state:'failed',category:'unknown'}).next,/再送せず/);
+  for(const [issue,reason] of [['tests-invalid',/追加テスト/],['candidate-failed',/候補の実装/],
+    ['mutation-invalid',/検査器/],['environment',/検査環境/]]){
+    const category=issue==='environment'?issue:issue==='mutation-invalid'?'acceptance-plan':'implementation';
+    const assessment=goalOutcome({...run,state:'held',acceptance:{...acceptance,calibration:{state:'passed'},
+      state:category==='implementation'?'failed':'unconfirmed',
+      record:{iteration:1,rows:[{id,pass:false,category,issue}]}}});
+    assert.match(assessment.checks[0].label,reason);
+    assert.equal(assessment.delivery.count,0);
+  }
+});
+
+test('function check interruptions direct the owner to the checker and never report a rejected implementation',()=>{
+  const id='price',functionChecks=[{id,moduleFile:'price.mjs',exportName:'price',count:4}];
+  for(const [category,message] of [['acceptance-plan',/検査器/],['environment',/検査環境/],['unknown',/再送せず/]]){
+    const result=goalOutcome({...run,state:'held',acceptance:{...policy,checks:[{id}],functionChecks,state:'unconfirmed',
+      calibration:{state:'passed'},record:{iteration:1,rows:[{id,pass:false,category}]}}});
+    assert.match(result.next,message);
+    assert.match(result.checks[0].label,/確認不能/);
+    assert.equal(result.delivery.count,0);
+  }
+});
+
+test('a later quality group with a checker anomaly takes precedence over missing coverage',()=>{
+  const checks=[{id:'bounds'},{id:'pairs'}],qualityGroups=checks.map(({id})=>({id,steps:[{id:'same',label:id}]}));
+  const report={...run,state:'held',acceptance:{...policy,qualityGroups,checks,state:'unconfirmed',record:{iteration:1,
+    rows:[{id:'bounds',pass:false,category:'implementation',failedChecks:['same']},
+      {id:'pairs',pass:false,category:'acceptance-plan',issue:'mutation-invalid'}]}}};
+  const result=goalOutcome(report);
+  assert.match(result.checks[0].label,/bounds/);
+  assert.match(result.checks[1].label,/検査器/);
+  assert.match(result.next,/検査器/);
+  assert.equal(result.delivery.count,0);
+});
+
 test('registered v2 explains pre-review checks and distinguishes passing checks from an Inbox delivery',()=>{
   const acceptance={...policy,version:2,state:'pending'};
   const draft=goalOutcome({...run,state:'draft',acceptance});

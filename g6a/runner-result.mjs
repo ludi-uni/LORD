@@ -1,5 +1,5 @@
 import {directoryCheck} from './browser-checks.mjs';
-import {inspectionByParser,runTimeMutationCheck} from './inspection-checks.mjs';
+import {inspectionByParser,qualityParser,qualityReport,isCalibratedInspection} from './inspection-checks.mjs';
 
 const text = data => new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data);
 
@@ -18,9 +18,14 @@ function inspectionReport(stdout,execution,check){
   return check.counts(failures);
 }
 
-function mutationInvalidReport(stdout,execution){
-  return execution.exitCode===1&&execution.state==='nonzero-exit'&&
-    text(stdout)===JSON.stringify({version:1,invalid:true})+'\n';
+function mutationInvalidReason(stdout,execution){
+  if(execution.exitCode!==1||execution.state!=='nonzero-exit')return null;
+  const line=text(stdout);
+  if(line===JSON.stringify({version:1,invalid:true})+'\n')return 'nonzero-exit';
+  for(const reason of ['tests-invalid','candidate-failed','baseline-failed','mutation-invalid','inspection-error']){
+    if(line===JSON.stringify({version:1,invalid:reason})+'\n')return reason;
+  }
+  return null;
 }
 
 function tap(stdout) {
@@ -53,15 +58,21 @@ function pytest(stdout) {
   out.tests=out.pass+out.fail+out.cancelled+out.skipped+out.todo;
   return out;
 }
-export function judgeResult({execution,parser,minTests,stdout,logLimited}) {
+export function judgeResult({execution,parser,minTests,inspectionSteps,stdout,logLimited}) {
   const fail=(reason,counts=null)=>({pass:false,reason,counts});
   if(!['normal-exit','nonzero-exit'].includes(execution.state))return fail(execution.state);
   if(logLimited)return fail('result-unparseable');
   if(parser==='exit-code')return execution.exitCode===0?{pass:true,reason:'pass',counts:null}:fail('nonzero-exit');
   let counts;
   try {
-    const inspection=inspectionByParser(parser);
-    if(inspection===runTimeMutationCheck&&mutationInvalidReport(stdout,execution))return fail('nonzero-exit');
+    const quality=parser===qualityParser?qualityReport(inspectionSteps):undefined;
+    if(parser===qualityParser&&!quality)return fail('result-unparseable');
+    if(quality&&minTests!==quality.steps.length)return fail('result-unparseable');
+    const inspection=quality??inspectionByParser(parser);
+    if(isCalibratedInspection(inspection)){
+      const reason=mutationInvalidReason(stdout,execution);
+      if(reason)return fail(reason);
+    }
     counts=inspection?inspectionReport(stdout,execution,inspection):(parser==='node-tap'?tap:pytest)(text(stdout));
   } catch {return fail('result-unparseable');}
   if(!counts)return fail('result-unparseable');

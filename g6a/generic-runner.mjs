@@ -77,7 +77,8 @@ export function createRunner({registry,store,oracleStore=null,cacheRegistry=new 
           if(oracle)result.privateOverlayUnchanged=oracleStore.collect(oracle,overlay).digest===overlay.digest;
           check(result.sourceUnchanged&&result.cacheUnchanged!==false&&result.privateOverlayUnchanged!==false,'post-run-input-mismatch');
         }
-        result.verdict=judgeResult({execution:result.execution,parser:command.parser,minTests:command.minTests,stdout,logLimited});
+        result.verdict=judgeResult({execution:result.execution,parser:command.parser,minTests:command.minTests,
+          inspectionSteps:command.inspectionSteps,stdout,logLimited});
         if(released===false)result.verdict={pass:false,reason:'resource-release-unconfirmed',counts:result.verdict.counts};
         if(result.verdict.pass) {
           check(!framed.invalid&&framed.artifacts.size===command.artifacts.length,'required-artifacts-missing-or-invalid');

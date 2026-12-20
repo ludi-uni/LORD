@@ -2,36 +2,14 @@
 // Each run loads the candidate tests in a fresh child with only its case readable.
 import fs from 'node:fs';
 import {run} from 'node:test';
+import {dirname,join} from 'node:path';
 
-const faults={
-  valid:'valid',
-  'valid-with-fallback':"valid&&fallback!=='時刻未記録'",
-  zero:'value===0',
-  negative:"typeof value==='number'&&Number.isFinite(value)&&value<0",
-  fraction:"typeof value==='number'&&Number.isFinite(value)&&!Number.isInteger(value)",
-  'numeric-string':"typeof value==='string'&&/^\\d+$/.test(value)",
-  'empty-string':"value===''",
-  null:'value===null',
-  omitted:'value===undefined',
-  nan:'Number.isNaN(value)',
-  infinite:'value===Infinity||value===-Infinity',
-  'above-range':'Number.isSafeInteger(value)&&value>8640000000000000',
-  'default-label':"!valid&&fallback==='時刻未記録'",
-  'custom-label':"!valid&&fallback!==''&&fallback!=='時刻未記録'",
-  'empty-label':"!valid&&fallback===''"
-};
-const root='/tmp/quality',file=root+'/expiry-time.test.mjs',moduleFile=root+'/request-ui/expiry-time.mjs';
-const prefix=fs.readFileSync('/cache/original.test.mjs'),base=fs.readFileSync('/cache/original.mjs','utf8');
-const tests=fs.readFileSync('g6a/expiry-time.test.mjs');
-const candidate=fs.readFileSync('g6a/request-ui/expiry-time.mjs');
-const formatter=condition=>"function formatRunTime(value,fallback='時刻未記録'){\n"+
-  '  const valid=validExpiryTime(value);\n'+
-  (condition?"  if("+condition+")return 'MUTATED';\n":'')+
-  "  return valid?new Date(value).toLocaleString('ja-JP'):fallback;\n}";
-// Helpers in the control module resolve the unmodified local function.
-// Only tests importing the target see the injected fault.
-const control=condition=>base+'\n'+formatter()+'\nconst checkedFormatRunTime='+formatter(condition)+
-  ';\nexport {checkedFormatRunTime as formatRunTime};\n';
+const {testFile,moduleFile:modulePath,common,reference,mutants,cut}=JSON.parse(fs.readFileSync('/cache/quality.json','utf8'));
+const root='/tmp/quality',file=join(root,testFile),moduleFile=join(root,modulePath);
+const prefix=fs.readFileSync('/cache/original.test.mjs'),base=fs.readFileSync('/cache/original.mjs');
+const tests=fs.readFileSync(testFile),candidate=fs.readFileSync(modulePath);
+const prefixModule=cut?Buffer.concat([base.subarray(0,cut[0]),base.subarray(cut[1])]):base;
+const control=source=>Buffer.concat([prefixModule,Buffer.from(common+source)]);
 
 async function suite(source){
   fs.writeFileSync(moduleFile,source);
@@ -62,28 +40,30 @@ async function suite(source){
 }
 
 async function inspect(){
-  if(tests.length<=prefix.length||!tests.subarray(0,prefix.length).equals(prefix))return null;
-  fs.mkdirSync(root+'/request-ui',{recursive:true});
+  if(tests.length<=prefix.length||!tests.subarray(0,prefix.length).equals(prefix))return 'tests-invalid';
+  fs.mkdirSync(dirname(moduleFile),{recursive:true});
+  fs.mkdirSync(dirname(file),{recursive:true});
   fs.writeFileSync(file,prefix);
   const prior=await suite(base);
-  if(!prior||prior.some(c=>c.failed))return null;
+  if(!prior||prior.some(c=>c.failed))return 'baseline-failed';
   fs.writeFileSync(file,tests);
-  const correct=await suite(control());
+  const correct=await suite(control(reference));
   if(!correct||correct.length<=prior.length||correct.some(c=>c.failed)||
-    !prior.every((c,i)=>c.key===correct[i].key))return null;
+    !prior.every((c,i)=>c.key===correct[i].key))return 'tests-invalid';
   const sameTests=rows=>rows?.length===correct.length&&rows.every((c,i)=>c.key===correct[i].key);
   const actual=await suite(candidate);
-  if(!sameTests(actual)||actual.some(c=>c.failed))return null;
+  if(!sameTests(actual)||actual.some(c=>c.failed))return 'candidate-failed';
 
   const checks=[];
-  for(const [id,condition] of Object.entries(faults)){
-    const rows=await suite(control(condition));
-    if(!sameTests(rows)||rows.slice(0,prior.length).some(c=>c.failed))return null;
+  for(const {id,source} of mutants){
+    const rows=await suite(control(source));
+    if(!sameTests(rows)||rows.slice(0,prior.length).some(c=>c.failed))return 'mutation-invalid';
     checks.push({id,pass:rows.slice(prior.length).some(c=>c.assertion)});
   }
   return checks;
 }
 
-const checks=await inspect();
-process.stdout.write(JSON.stringify(checks?{version:1,checks}:{version:1,invalid:true})+'\n');
-process.exitCode=checks?.every(row=>row.pass)?0:1;
+// Failures of the driver itself are not errors in the submitted test code.
+const checks=await inspect().catch(()=>'inspection-error');
+process.stdout.write(JSON.stringify(Array.isArray(checks)?{version:1,checks}:{version:1,invalid:checks})+'\n');
+process.exitCode=Array.isArray(checks)&&checks.every(row=>row.pass)?0:1;

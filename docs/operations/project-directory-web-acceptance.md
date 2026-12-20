@@ -23,7 +23,7 @@
 
 ## 登録例
 
-[ホスト登録](../../g6a/orchestration-connections.mjs) が `LORD_ORCHESTRATION_REGISTRATION` の絶対パスから読み込む管理者用ESモジュールの例です。例の相対importは登録ファイルをLORDインストールのルートに置いた場合のものです。パスや識別子は管理者が取り決めた値に置き換えます。既にある接続設定とほかのプロジェクトの登録を維持してください。1プロジェクトに2つの検収ポリシーは登録できません。既存の検査条件をこの例だけで置き換えないでください。
+[ホスト登録](../../g6a/orchestration-connections.mjs) が `LORD_ORCHESTRATION_REGISTRATION` の絶対パスから読み込む管理者用ESモジュールの例です。例の相対importは登録ファイルをLORDインストールのルートに置いた場合のものです。パスや識別子は管理者が取り決めた値に置き換えます。既にある接続設定とほかのプロジェクトの登録を維持してください。同じプロジェクトでも、依頼本文が異なれば[案件ごとの検査](test-quality-registration.md)を登録できます。同じ依頼への重複登録はできません。既存の検査条件をこの例だけで置き換えないでください。
 
 ```js
 import {readFileSync} from 'node:fs';
