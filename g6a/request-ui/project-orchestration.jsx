@@ -731,11 +731,21 @@ const goalStopReasons={
 const visibleRunReason=run=>run.ownerQuestion?'次に進むため、整理方針の判断が必要です。':run.goalMode?(goalStopReasons[run.reason]??run.reason):run.reason;
 
 function stageStateText(stage){
+  if(stage.workerChanges?.pass===false)return '変更申告を照合できず保留';
+  if(stage.workerReadback?.pass===false)return '最終書き込み後の読了を確認できず保留';
   if(stage.reviewCorrecting)return 'レビューを再確認中';
   if(stage.partialHandoff)return '途中成果をレビューへ引き継ぎ';
   if(stage.replyRejected)return '返答を受け取り、検証で停止';
   if(stage.stoppedAfterOperations)return 'フォルダ操作後に停止';
   return states[stage.state]??stage.state??'未開始';
+}
+function WorkerChanges({changes,iteration}){
+  const paths=value=>array(value).filter(path=>typeof path==='string');
+  const labels={verified:'実際の変更と一致',missing:'必須の変更が不足',undeclared:'変更一覧が未申告',disagreement:'実際の変更と不一致',invalid:'変更一覧の形式が不正'};
+  const list=(label,value)=>{const items=paths(value);return <li><strong>{label}</strong>　{items.length?items.join('、'):'なし'}</li>;};
+  return <details className="worker-changes" open={!changes.pass}><summary>第{iteration+1}周の変更申告　{labels[changes.status]??'確認不能'}</summary>
+    <ul>{list('実際の変更',changes.changed)}{list('未変更の必須ファイル',changes.missing)}{list('申告から漏れた変更',changes.unreported)}{list('申告のみで差分なし',changes.overclaimed)}</ul>
+  </details>;
 }
 function stageTitle(run,stage){
   const label=roleLabel(stage.role);
@@ -774,6 +784,7 @@ function ExecutionSummary({run}){
   const reconcile=!draft&&run.goalMode&&!!run.acceptance;
   const recommendation=draft?workflowRecommendation(run):null;
   const reading=goalReadMode(run.acceptance?.contextMode);
+  const batch=reading.batchWorkerReads&&run.acceptance.paths.length>1;
   return <>
     {reconcile&&<GoalReconciliation outcome={outcome}>{checks}</GoalReconciliation>}
     <section className="notice"><h3>{run.goalMode?'ゴールまで進める':'実行期限'}</h3>
@@ -796,10 +807,46 @@ function ExecutionSummary({run}){
         {run.acceptance.promptStyle==='scoped-v1'&&<p>工程別の指示を使用します。各担当に必要な条件と直近の関連する返答を渡します。</p>}
         {run.acceptance.editMode==='diff-v1'&&<p>差分編集を使用します。実装担当がファイルを最後まで読み、LORD が読み取った版と一致する場合だけ置換や末尾への追記を適用します。</p>}
         {run.acceptance.contextMode==='focused-v1'&&<p>承認したファイルの本文を自動で読み取ります。実装担当には1ファイルずつ、レビュー担当には入力上限に収まる場合にまとめて渡します。必要に応じて再読できます。</p>}
-        {reading.windowed&&<p>承認したファイルを実装時は1件ずつ、レビュー時は入力上限に収まればまとめて読み取ります。読み取った長い本文は次の送信から順に省き、必要な箇所を再読できます。</p>}
+        {reading.windowed&&!batch&&<p>承認したファイルを実装時は1件ずつ、レビュー時は入力上限に収まればまとめて読み取ります。読み取った長い本文は次の送信から順に省き、必要な箇所を再読できます。</p>}
         {reading.pairReviewPages&&<p>{reading.pairWorkerPages?'実装と独立レビュー':'独立レビュー'}で分けて読む場合は、同じファイルの連続した最大2ページをまとめて送ります。上限を超える場合は1ページずつ送ります。</p>}
+        {reading.reuseWorkerReads&&<p>実装担当が更新後のファイルを最後まで読み直すと、別のファイルの作業中はその本文の再送を省きます。必要な箇所は再読できます。独立レビューでは全対象を改めて確認します。</p>}
+        {batch&&reading.progressWorkerReads&&<p>最終書き込み後の読了状況を実装担当に伝えます。確認済みの範囲、今回の入力で確認する範囲、残りを区別します。必要な箇所は再読できます。</p>}
+        {batch&&reading.editWorkerReads&&<p>実装担当だけに、編集前の読了状況と今回の入力に全文があるファイルの番号を伝えます。修正時は前の周の品質検査から分かる修正候補も示します。必要な原文は引き続き読み直せます。</p>}
+        {run.acceptance.expectationCheck==='reference-v1'&&<p>登録テストを更新するたびに、追加テストを参照実装で確認します。実装担当には不一致の種類と特定できた行番号を伝えます。正解や検査ログは送りません。独立検査とレビューも実施します。</p>}
+        {run.acceptance.finalReadPolicy==='all-after-write-v1'&&<>
+          <p>実装担当が書き込んだ場合、最終書き込み後に変更していないファイルも含めて全件を読み直す必要があります。記録が不足するとレビュー前に保留します。</p>
+          {array(run.stages).filter(stage=>stage.role==='worker'&&stage.workerReadback).map(stage=>{
+            const check=stage.workerReadback;
+            return <p key={stage.iteration??0}>第{(stage.iteration??0)+1}周の読了確認　{check.pass
+              ?check.status==='no-write'?'書き込みなし':'全件の再読を確認'
+              :'確認できませんでした。'+(array(check.missing).length?'不足したファイルは '+check.missing.join('、')+' です。':'')}</p>;
+          })}
+        </>}
+        {array(run.acceptance.requiredChanges).length>0&&<>
+          <p>変更必須のファイル　{run.acceptance.requiredChanges.join('、')}</p>
+          <p>完了時には、実装担当の変更一覧と、依頼の開始時からの差分を照合します。前の周で行った変更も含みます。</p>
+          <p>必須の変更が足りない場合や申告が実際の変更と異なる場合は、独立検査の前に保留します。参照だけのファイルに書き込みは不要です。</p>
+          {array(run.stages).filter(stage=>stage.role==='worker'&&stage.workerChanges).map(stage=>
+            <WorkerChanges key={stage.iteration??0} changes={stage.workerChanges} iteration={stage.iteration??0}/>)}
+        </>}
+        {batch&&<p>{reading.splitWorkerReads?'各実装工程の初回と、実装担当が全件の再読を求めたときに、承認したファイルを登録順にまとめます。版情報などを含めて48 KiBを超える場合や、入力上限に収まらない場合は、続きの要求ごとに次の組を渡します。1ファイルでも大きすぎる場合はページに分けます。':'各実装工程の初回に、承認した全ファイルを登録順にまとめて渡します。全件の再読は実装担当が求めたときだけ行います。ファイル名や版情報を含めて48 KiBを超える場合や、入力上限に収まらない場合は個別に読み取ります。'}</p>}
         <p>更新・検査の対象　{run.acceptance.paths.join('、')}</p>
         {draft&&checks}
+        {array(run.acceptance.functionChecks).map(group=><details key={group.id}>
+          <summary>関数の動作検査　{group.id}（入力{group.count}組）
+            {run.acceptance.calibration?.failedCheck===group.id&&'　事前校正で停止'}
+          </summary>
+          <p>対象関数　<code>{group.exportName}</code><br/>実装　<code>{group.moduleFile}</code></p>
+          <p>戻り値と境界値を確認し、入力の変更、標準出力・標準エラーへの書き込み、関数やグローバルな状態の変更を検査します。</p>
+        </details>)}
+        {array(run.acceptance.qualityGroups).map(group=><details key={group.id}>
+          <summary>テスト品質　{group.id}（{group.steps.length}条件）
+            {run.acceptance.calibration?.failedCheck===group.id&&'　事前校正で停止'}
+          </summary>
+          <p>対象関数　<code>{group.target.name}({group.target.parameters.join(', ')})</code></p>
+          <p>実装　<code>{group.target.moduleFile}</code><br/>テスト　<code>{group.target.testFile}</code></p>
+          <ul>{group.steps.map(step=><li key={step.id}>{step.label} <code>{step.id}</code></li>)}</ul>
+        </details>)}
         <details><summary>対象の版と変更記録</summary>
           <p>基点　<code>{run.acceptance.baselineDigest}</code></p>
           <p>検査の版　<code>{run.acceptance.planDigest}</code></p>
@@ -840,7 +887,8 @@ function RunConsultation({run,awaitingStatus}){
     </ol>}
     {stages.map((stage,index)=><section key={index} id={responseId(index)} className="consult-response" hidden={openIndex!==index} aria-labelledby={`${responseId(index)}-heading`}>
       <h4 id={`${responseId(index)}-heading`}>{stageTitle(run,stage)}の返答</h4>
-      {openIndex===index&&(typeof stage.output==='string'&&stage.output.trim()?<pre>{stage.output}</pre>:<p>{stage.replyRejected?'返答は受信済みです。この実行では本文が保存されていません。':'返答の記録はありません。'}</p>)}
+
+      {openIndex===index&&(typeof stage.output==='string'&&stage.output.trim()?<pre>{stage.output}</pre>:<p>{stage.workerChanges?.pass===false?'変更申告を照合できず、完了報告は受理されませんでした。':stage.workerReadback?.pass===false?'最終書き込み後の読了を確認できず、完了報告は受理されませんでした。':stage.replyRejected?'返答は受信済みです。この実行では本文が保存されていません。':'返答の記録はありません。'}</p>)}
     </section>)}
     <details className="consult-task"><summary>依頼本文</summary><pre>{run.task}</pre></details>
   </>;

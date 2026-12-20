@@ -85,6 +85,16 @@ test('the selected browser check requires a matching registration; docs never ov
   assert.equal(diagnose().requirements.at(-1).status,'unregistered');
 });
 
+test('case-specific quality reports require validation without enabling browser access',()=>{
+  const spec={goalMode:true,routes:[],acceptance:{checks:[{id:'basic'},{id:'pairs'}]}};
+  const registration={inspectionTypes:()=>['stdout','node-test-quality-v1','node-test-quality-v1']};
+  const report=capabilityPreflight(sample,spec,registration,true);
+  const row=report.requirements.find(r=>r.id==='C13.validation');
+  assert.equal(row.method,'node-test-quality-v1');
+  assert.equal(row.status,'configured');
+  assert.ok(!report.requirements.some(r=>r.id==='C10.browser-operation'));
+});
+
 test('generated-test checks require validation without requesting a browser',()=>{
   const spec={goalMode:true,routes:[],acceptance:{checks:[{id:'run-time-test-quality'}]}};
   const registration={inspectionTypes:()=>['node-run-time-mutations-v1']};

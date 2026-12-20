@@ -8,6 +8,8 @@ const methods={
   workspace:'LORD経由のファイル操作','diff-v1':'差分編集',full:'全文編集',
   reviewer:'レビュー担当',stdout:'登録された出力検査',
   'node-run-time-mutations-v1':'生成テストの検出力を確認（日時の誤り15種類）',
+  'node-test-quality-v1':'案件に登録された条件で生成テストの検出力を確認',
+  'node-function-contract-v1':'関数の戻り値・入力の変更・出力・残る状態を検査',
   'playwright-directory-v1':'Playwrightで一覧の同期を検査',
   'playwright-run-list-v1':'Playwrightで承認期限を検査'
 };

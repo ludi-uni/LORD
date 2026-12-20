@@ -13,7 +13,10 @@ function category(row){
   if(funding.has(row.stop))return 'funding';
   if(row.workspace==='context-limit')return 'context-limit';
   if(row.workspace==='turn-budget-exhausted')return 'turn-limit';
+  if(row.workspace==='final-read-incomplete')return 'final-read-incomplete';
+  if(row.workspace==='change-report-mismatch')return 'change-report-mismatch';
   if(row.workspace==='format-limit'||row.replyError)return 'reply-rejected';
+  if(row.checkCategory==='acceptance-plan')return 'inspection-configuration';
   if(row.checkCategory==='environment'||row.checkCategory==='unknown')return 'inspection-unconfirmed';
   // Planner and reviewer decisions can carry arbitrary text, even a string
   // identical to one of the machine reasons. A structured decision wins.
@@ -45,7 +48,8 @@ export function holdSummaries(db,ids,revokedReason){
       case when json_valid(a.proof) then json_extract(a.proof,'$.spendingStop.code') end stop,
       case when json_valid(a.proof) then json_extract(a.proof,'$.workspaceStageStop') end workspace,
       case when json_valid(a.proof) then json_type(a.proof,'$.goalReplyError')='text' end replyError,
-      case when json_valid(a.proof) then json_extract(a.proof,'$.goalAcceptance.category') end checkCategory
+      case when json_valid(a.proof) then coalesce(json_extract(a.proof,'$.goalAcceptance.category'),
+        json_extract(a.proof,'$.inspectionCalibration.category')) end checkCategory
     from selected join orch_runs r on r.id=selected.id join jobs j on j.id=r.id
       left join orch_goal_runs g on g.run=r.id
       left join stages on stages.run=r.id left join attempts a on a.a=stages.attempt and a.j=r.id

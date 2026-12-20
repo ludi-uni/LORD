@@ -5,7 +5,7 @@ import {isAbsolute,join} from 'node:path';
 import {canonicalDigest} from './runner-profile.mjs';
 import {readRegular} from './tree-store-v2.mjs';
 import {browserCheckByParser} from './browser-checks.mjs';
-import {inspectionByParser} from './inspection-checks.mjs';
+import {inspectionByParser,qualityParser} from './inspection-checks.mjs';
 import {workspaceOperationLabels as operations} from './trusted-workspace-stage.mjs';
 
 // ludi-uni/ai-capability-map. Pin identifiers and the combined canonical
@@ -84,7 +84,7 @@ export function capabilityPreflight(catalog,spec,registration,eligible){
     try{types=registration?.inspectionTypes?.(spec);}catch{/* The draft no longer matches its registration. */}
   }
   const browser=types?.find(type=>browserCheckByParser(type));
-  const method=browser??types?.find(type=>inspectionByParser(type))??(types?.includes('stdout')?'stdout':null);
+  const method=browser??types?.find(type=>type===qualityParser||inspectionByParser(type))??(types?.includes('stdout')?'stdout':null);
   add('C13.validation',method,!registered?'unregistered':method?'configured':'stale');
   if(browser)add('C10.browser-operation',browser);
   return {approval:'separate',catalog:catalog.status,revision:catalog.revision,requirements};

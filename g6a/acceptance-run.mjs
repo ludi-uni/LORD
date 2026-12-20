@@ -26,7 +26,10 @@ export async function verifyChecks({plan,baseline,candidate,mode,ticket,controls
   const rows=[];
   function canRun() {return !signal?.aborted&&Date.now()<ticket.deadline&&isActive();}
   async function observe(spec,source,role) {
-    if(!canRun())return {status:'unknown',reason:'verifier-boundary-closed'};
+    // Between control runs the previous runner has already settled. A revoked
+    // or expired approval here has no outstanding calibration process.
+    if(!canRun())return {status:mode==='calibration'&&spec.calibrationCases?'environment':'unknown',
+      reason:'verifier-boundary-closed'};
     if(methodStatus[spec.method]!=='implemented')return {status:'owner-decision',reason:'method-not-implemented'};
     const {tree,restored}=effectiveTree(source,spec,store.limits);
     const binding={role,input:source.digest,effectiveTree:tree.digest,restored};
@@ -37,7 +40,8 @@ export async function verifyChecks({plan,baseline,candidate,mode,ticket,controls
     }
     const purpose=mode==='calibration'?'acceptance-calibration':ticket.purpose;
     let response;
-    try {response=await runner.run({requestKey:`${ticket.id}-${rows.length}-${role}`,purpose,phase:spec.phase,
+    const requestKey=`${ticket.id}-${spec.calibrationCases?spec.id:rows.length}-${role}`;
+    try {response=await runner.run({requestKey,purpose,phase:spec.phase,
       profileRef:spec.profile,baselineManifest:baseline,candidateManifest:tree,baselineDigest:baseline.digest,candidateDigest:tree.digest,
       deadline:ticket.deadline,signal,...(spec.privateOverlay?{privateOverlay:spec.privateOverlay}:{})});}
     catch {return {...binding,status:'unknown',reason:'runner-response-unavailable'};}
@@ -45,6 +49,19 @@ export async function verifyChecks({plan,baseline,candidate,mode,ticket,controls
     const b={...binding,runner:r};
     if(r.stop.external==='unknown'||!r.stop.localClosed||r.container?.released===false)return {...b,status:'unknown',reason:'runner-not-settled'};
     if(r.sourceUnchanged!==true||r.logs?.truncated)return {...b,status:'environment',reason:r.verdict.reason};
+    if(spec.calibrationCases){
+      const reason=r.verdict.reason;
+      if(r.binding.requestKey!==requestKey||r.cacheUnchanged!==true||!equal(r.binding.cache,profiles.resolve(spec.profile).prepare.cache))
+        return {...b,status:'environment',reason:'inspection-cache-mismatch'};
+      const invalidTest=reason==='tests-invalid'||reason==='candidate-failed';
+      if(invalidTest||reason==='baseline-failed'||reason==='mutation-invalid'){
+        // Only a predeclared negative control can expect an unscored outcome.
+        if(mode==='calibration')return {...b,status:'observed',observation:observationDigest({result:reason,counts:null})};
+        return {...b,status:invalidTest?'implementation':'acceptance-plan',reason};
+      }
+      if(reason==='result-unparseable'||reason==='nonzero-exit'||reason==='inspection-error')
+        return {...b,status:'acceptance-plan',reason:'inspection-invalid'};
+    }
     if(spec.oracleKind==='private-probe') {
       const observation=privateObservation(r);
       return observation?{...b,status:'observed',observation}:{...b,status:'environment',reason:'private-harness-or-entry-unconfirmed'};
@@ -68,7 +85,19 @@ export async function verifyChecks({plan,baseline,candidate,mode,ticket,controls
     const samples=[];
     try {
       oracle=loadOracle(spec,oracleStore);
-      if(mode==='calibration') {
+      if(mode==='calibration'&&spec.calibrationCases){
+        const cases=spec.calibrationCases;
+        check(cases.length>0&&cases[0].expected===oracle.expected,'invalid-inspection-controls');
+        for(const {role,source,expected} of cases){
+          const sample=await observe(spec,source,role);
+          samples.push(sample);
+          if(sample.status!=='observed'||sample.observation!==expected)break;
+        }
+        const last=samples.at(-1);
+        const pass=samples.length===cases.length&&last.status==='observed'&&last.observation===cases.at(-1).expected;
+        rows.push({id:spec.id,oracleDigest:spec.oracle.sha256,pass,category:pass?null:
+          ['unknown','environment'].includes(last.status)?last.status:'acceptance-plan',samples});
+      }else if(mode==='calibration') {
         const cases=spec.calibration==='baseline-control'?[['baseline',baseline]]:[['baseline',baseline],['positive',controls.get(spec.positive)],['negative',controls.get(spec.negative)]];
         for(const [role,m] of cases) {
           check(m?.digest===(role==='baseline'?baseline.digest:spec[role]),'control-manifest-mismatch',spec.id);
@@ -86,11 +115,12 @@ export async function verifyChecks({plan,baseline,candidate,mode,ticket,controls
         rows.push({id:spec.id,oracleDigest:spec.oracle.sha256,pass,category:pass?null:s.status==='observed'?'implementation':s.status,samples});
       }
     } catch(e) {rows.push({id:spec.id,oracleDigest:spec.oracle.sha256,pass:false,category:'acceptance-plan',diagnostic:e.code??'evidence-invalid',samples});}
-    if(rows.at(-1).category==='unknown') break;
+    if(rows.at(-1).category==='unknown'||(mode==='calibration'&&spec.calibrationCases&&!rows.at(-1).pass))break;
   }
   const categories=['unknown','owner-decision','environment','acceptance-plan','implementation-plan','implementation'];
   const category=categories.find(c=>rows.some(r=>r.category===c))??null;
   return evidence({version:1,kind:mode,attempt:ticket.id,planDigest:plan.digest,baselineDigest:baseline.digest,
+    ...(ticket.calibrationDigest?{calibrationDigest:ticket.calibrationDigest}:{}),
     candidateDigest:candidate?.digest??null,approval:ticket.approval,reservation:ticket.reservation,reviewDigest:ticket.reviewDigest,fixDigest:ticket.fixDigest,
     ruleDigest:ticket.ruleDigest,...(ticket.humanDigest?{humanDigest:ticket.humanDigest,delegation:ticket.approval,approvalRuleDigest:ticket.approvalRuleDigest}:{}),pass:category===null&&rows.length===plan.checks.length,category,rows,taskStateUnchanged:true});
 }

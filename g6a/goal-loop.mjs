@@ -212,7 +212,7 @@ export function goalReviewCorrectionPrompt({criteria,error,previousReply,observa
     '差し戻したレビュー: '+previousReply.trim()].join('\n');
 }
 
-export function parseGoalReview(text,{criteria,observedReads=[],observedLists=[],observedCleanup=[],workerOutput}={}){
+export function parseGoalReview(text,{criteria,observedReads=[],observedLists=[],observedCleanup=[],workerOutput,reviewContinuity}={}){
   if(!Array.isArray(criteria)||!criteria.length||criteria.some(row=>!object(row)||typeof row.id!=='string'))fail('invalid-criteria','完了条件を確認してください。');
   const value=json(text),observed=evidenceMap({observedReads,observedLists,observedCleanup,workerOutput}),byId=new Map(criteria.map(row=>[row.id,row]));
   if(!object(value)||!Object.keys(value).every(key=>['action','criteria','ownerDecision'].includes(key))||value.action!=='goal-review'||!Array.isArray(value.criteria)||!value.criteria.length||value.criteria.length!==byId.size)fail('invalid-review','レビューの判定数を確認してください。');
@@ -232,7 +232,9 @@ export function parseGoalReview(text,{criteria,observedReads=[],observedLists=[]
       if(!['evidence,id,status','evidence,finding,id,status'].includes(keys))
         fail('invalid-review',`条件 ${row.id} の verified に指定できるのは id、status、evidence と任意の説明 finding だけです。`);
     }else{
-      const keys=Object.keys(row).sort().join(',');
+      // Only the registered repair session can validate source references. All
+      // other reviews retain the original, closed set of response fields.
+      const keys=Object.keys(row).filter(k=>!(k==='basis'&&row.status==='unmet'&&reviewContinuity?.assess)).sort().join(',');
       if(!['cause,evidence,id,status','cause,id,status','cause,evidence,finding,id,status','cause,finding,id,status'].includes(keys)||typeof row.cause!=='string'||!row.cause.trim()||bytes(row.cause)>600)fail('missing-cause','未達または確認不能の原因を記録してください。');
     }
     const checkedEvidence=evidence.map(item=>{
@@ -259,14 +261,16 @@ export function parseGoalReview(text,{criteria,observedReads=[],observedLists=[]
     if(row.status==='verified'&&!checkedEvidence.some(item=>item.kind===byId.get(row.id).evidence)){
       fail('invalid-evidence',`条件 ${row.id} の達成には計画で指定した種類の証拠が必要です。`);
     }
-    result.push({id:row.id,status:row.status,evidence:checkedEvidence,...(row.status==='verified'?{}:{cause:row.cause.trim()}),...(finding===undefined?{}:{finding:finding.trim()})});
+    const assessed=row.status==='unmet'&&reviewContinuity?.assess?reviewContinuity.assess(row):null;
+    result.push({id:row.id,status:row.status,evidence:checkedEvidence,...(row.status==='verified'?{}:{cause:row.cause.trim()}),
+      ...(finding===undefined?{}:{finding:finding.trim()}),...assessed});
   }
   if(value.ownerDecision!==undefined){
     const owner=value.ownerDecision;
     if(!object(owner)||typeof owner.needed!=='boolean'||owner.needed&&(!exact(owner,['needed','reason'])||typeof owner.reason!=='string'||!owner.reason.trim())||!owner.needed&&!exact(owner,['needed']))fail('invalid-review','ownerDecision の reason は needed が true の場合だけ必須です。false の場合は needed のみを指定してください。');
-    if(owner.needed)return {criteria:result,ownerDecision:{needed:true,reason:owner.reason.trim()}};
+    if(owner.needed)return {criteria:reviewContinuity?.reconcile?.(result)??result,ownerDecision:{needed:true,reason:owner.reason.trim()}};
   }
-  return {criteria:result};
+  return {criteria:reviewContinuity?.reconcile?.(result)??result};
 }
 
 export function nextGoalDecision({review,previousReview,iteration,stalledCauses=[],continueUnmet=false,maxIterations=GOAL_MAX_ITERATIONS,modelCalls=0,maxModelCalls=GOAL_DEFAULT_MODEL_CALLS}={}){

@@ -22,7 +22,7 @@ function initRepository(dir,names){
   return git('rev-parse','HEAD').trim();
 }
 
-export function openBenchmarkDesk({root,id,adapter,model,backend,git=true,promptStyle,editMode,contextMode}){
+export function openBenchmarkDesk({root,id,adapter,model,backend,git=true,promptStyle,editMode,contextMode,finalReadPolicy,requiredChanges,repairReview,findingChecks}){
   if(!path.isAbsolute(root)||fs.readdirSync(root).length)throw Error('A new empty directory is required');
   const example=cases.find(item=>item.id===id);
   if(!example)throw Error('Unknown benchmark');
@@ -45,7 +45,7 @@ export function openBenchmarkDesk({root,id,adapter,model,backend,git=true,prompt
     service.setNormalPermission(project.id,{enabled:true,previous:null});
     const body={task:example.request,goalMode:true,goalMaxCalls:32,folderAccess:'edit',expectedFolderBinding:binding,
       stageAccess:{planner:'none',instructor:'none',worker:'edit',reviewer:'read'}};
-    const {policy,store}=benchmarkAcceptance({id,root,projectId:project.id,folderBinding:binding,backend,promptStyle,editMode,contextMode});
+    const {policy,store}=benchmarkAcceptance({id,root,projectId:project.id,folderBinding:binding,backend,promptStyle,editMode,contextMode,finalReadPolicy,requiredChanges,repairReview,findingChecks});
     const s=projectOrchestration(c,connections,projectFolders(root),undefined,undefined,new Map([[project.id,policy]]));
     return {root,c,dir,commit,project,body,binding,store,s};
   }catch(error){c.db.close();throw error;}

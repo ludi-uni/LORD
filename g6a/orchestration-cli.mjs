@@ -7,6 +7,7 @@ import {randomUUID} from 'node:crypto';
 import {restrictions} from '../g3b/l1-config.mjs';
 import {withNormalDevinWorkspace} from './normal-devin-workspace.mjs';
 import {resolveCodexRuntime} from './codex-runtime.mjs';
+import {invokeCodexReview} from './codex-review-transport.mjs';
 
 export const cliCatalog=[
   {id:'codex',label:'Codex',command:'codex',destination:'OpenAI / Codex (gpt-6.2-sol)'},
@@ -106,7 +107,7 @@ export async function withCatalogProfile(id,read){
 }
 const denyDevin=['read','edit','grep','glob','exec','Read(/**)','Write(/**)','Fetch(https://*/*)','Fetch(http://*/*)','mcp__*'];
 const denyAgy=['read_file','write_file','read_url','execute_url','command','mcp'].map(action=>action+'(*)');
-export async function cliRequest(id,prompt,cwd,home,model=null,qualificationCall=null,callSessionId=null,diagnostic=false,structuredUsage=false){
+export async function cliRequest(id,prompt,cwd,home,model=null,qualificationCall=null,callSessionId=null,diagnostic=false,structuredUsage=false,independentReview=false){
   if(model!==null&&(typeof model!=='string'||!model||model.startsWith('-')||model.trim()!==model||/[\u0000-\u001f\u007f]/.test(model)))throw Error('モデル名を確認してください。');
   const selection=model===null?[]:['--model',model];
   if(id==='codex'){
@@ -114,6 +115,7 @@ export async function cliRequest(id,prompt,cwd,home,model=null,qualificationCall
     const flags=[...restrictions],at=flags.indexOf('cli_auth_credentials_store="keyring"');
     if(at<1||flags[at-1]!=='-c')throw Error('Codexの設定を確認してください。');
     flags.splice(at-1,2);
+    if(independentReview)return {reviewFlags:flags,model:model??'gpt-6.2-sol'};
     return {args:['exec','--ephemeral','--ignore-user-config','--ignore-rules','--skip-git-repo-check',...(structuredUsage?['--json']:[]),
       ...flags,'-c','model_provider="openai"','--model',model??'gpt-6.2-sol','--color','never','-'],input:prompt};
   }
@@ -183,7 +185,7 @@ export function childEnvironment(id,home){
   if(id==='claude')env.CLAUDE_CONFIG_DIR=home;
   return env;
 }
-export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=null,normalProjectId,normalWorkspaceIdentity,onDiagnostic,onUsage,onBeforeContact,onContact,spawnProcess=spawn}={}){
+export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=null,normalProjectId,normalWorkspaceIdentity,onDiagnostic,onUsage,onBeforeContact,onContact,spawnProcess=spawn,independentReview=false}={}){
   const normalWorkspace=normalProjectId!==undefined;
   if(!entries.has(id)||(!normalWorkspace&&!path.isAbsolute(cwd))||normalWorkspace&&(id!=='devin'||qualificationCall!==null||!normalWorkspaceIdentity)||typeof prompt!=='string'||!prompt.trim())throw Error('CLIの要求を確認してください。');
   signal?.throwIfAborted();
@@ -194,7 +196,9 @@ export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=nu
     const claudeDiagnostic=id==='claude'&&typeof onDiagnostic==='function';
     const claudeStructured=id==='claude'&&(claudeDiagnostic||structuredUsage);
     const claudeSessionId=claudeStructured?randomUUID():null;
-    const request=await cliRequest(id,prompt,workingDirectory,config.home,model,qualificationCall,claudeSessionId,claudeStructured,structuredUsage);
+    const request=await cliRequest(id,prompt,workingDirectory,config.home,model,qualificationCall,claudeSessionId,claudeStructured,structuredUsage,independentReview);
+    if(request.reviewFlags)return invokeCodexReview({binary,flags:request.reviewFlags,cwd:workingDirectory,env,signal,
+      model:request.model,prompt,onBeforeContact,onContact,spawnProcess,onUsage:usage=>usageReport(onUsage,usage)});
     try{
       const {args,input}=request;
       // The caller rechecks approval immediately after it owns the shared

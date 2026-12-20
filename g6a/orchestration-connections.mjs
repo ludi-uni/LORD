@@ -88,15 +88,28 @@ async function hostRegistration(root){
   if(!isAbsolute(file))throw Error('接続登録のファイルには絶対パスを指定してください。');
   const {connections=[],cliModelCatalog,goalAcceptances=[],capabilityMapRoot}=await import(pathToFileURL(file).href);
   if(!Array.isArray(connections))throw Error('接続登録ファイルに connections がありません。');
+  const acceptances=indexGoalAcceptances(goalAcceptances);
+  return {entries:buildConnections(connections,cliModelCatalog,{root}),acceptances,capabilityMapRoot};
+}
+
+export function indexGoalAcceptances(goalAcceptances){
   if(!Array.isArray(goalAcceptances))throw Error('独立検収の登録を確認してください。');
   const acceptances=new Map();
   for(const policy of goalAcceptances){
-    if(typeof policy?.projectId!=='string'||!policy.projectId||acceptances.has(policy.projectId)||
+    if(typeof policy?.projectId!=='string'||!policy.projectId||
       !['prepare','begin','validatePlan','verify','reviewData','bindReview','confirm','intact'].every(key=>typeof policy[key]==='function'))
       throw Error('プロジェクトの検収登録が不正または重複しています。');
-    acceptances.set(policy.projectId,policy);
+    const {projectId,task}=policy,prior=acceptances.get(projectId);
+    // Existing opaque registrations own a single project. Never use them as
+    // fallbacks for a missing or ambiguous task.
+    if(task===undefined&&!prior){acceptances.set(projectId,policy);continue;}
+    if(typeof task!=='string'||!task.trim()||task!==task.trim()||Buffer.byteLength(task)>6000||
+      (prior&&(!(prior instanceof Map)||prior.has(task))))throw Error('依頼の検収登録が不正または重複しています。');
+    const tasks=prior??new Map();
+    tasks.set(task,policy);
+    acceptances.set(projectId,tasks);
   }
-  return {entries:buildConnections(connections,cliModelCatalog,{root}),acceptances,capabilityMapRoot};
+  return acceptances;
 }
 export async function hostConnections(root){return (await hostRegistration(root)).entries;}
 

@@ -52,10 +52,12 @@ function fixture(t,source=original){
   const spec={projectId:options.projectId,folder:{bindingId:options.folderBinding},task:options.task,goalMode:true,
     stageAccess:{planner:'none',instructor:'none',worker:'edit',reviewer:'read'}};
   spec.acceptance=policy.prepare(spec,io(source));
-  let n=0;
+  let n=0,calibration;
+  const calibrate=()=>calibration??=policy.calibrate({spec,approval:'approved',attempt:'planner',
+    deadline:Date.now()+100000,isActive:()=>true});
   async function verify(append,body=correct,tests=source[specFile]){
     const tree={[specFile]:tests+append,[helper]:source[helper]+body};
-    const record=await policy.verify({spec,files:io(tree),attempt:'case-'+(++n),approval:'approved',iteration:n,
+    const record=await policy.verify({spec,files:io(tree),calibration:await calibrate(),attempt:'case-'+(++n),approval:'approved',iteration:n,
       deadline:Date.now()+50000,isActive:()=>true});
     assert.ok(policy.intact(record));policy.confirm(io(tree),record);
     const {proof}=JSON.parse(store.get(record.ref));
@@ -64,7 +66,7 @@ function fixture(t,source=original){
     assert.ok(runner.sourceUnchanged&&runner.cacheUnchanged);
     return {record,runner};
   }
-  return {options,store,spec,policy,verify};
+  return {options,store,spec,policy,verify,calibrate};
 }
 
 test('test quality is bound to the registered files, host checks and approval',t=>{
@@ -123,6 +125,31 @@ test('only the first implementation round gets separate input and fallback guida
 });
 
 const docker={skip:process.env.LORD_RUNNER_DOCKER_TEST!=='1',timeout:150000};
+test('quality calibration runs the registered controls and is bound to this approval',docker,async t=>{
+  const {policy,store,spec,calibrate}=fixture(t);
+  const args={spec,files:io(original),attempt:'check',iteration:1,approval:'approved',
+    deadline:Date.now()+100000,isActive:()=>true};
+  assert.equal(spec.acceptance.calibrationRequired,true);
+  await assert.rejects(policy.verify(args),/校正/);
+  const proof=await calibrate();
+  assert.equal(proof.pass,true);
+  assert.equal(policy.calibrationIntact(proof,'approved','planner'),true);
+  assert.equal(policy.calibrationIntact(proof,'approved','other'),false);
+  await assert.rejects(policy.verify({...args,approval:'other',calibration:proof}),/校正/);
+  const {rows}=JSON.parse(store.get(proof.ref));
+  assert.deepEqual(rows[0].samples.map(s=>s.role),['positive','missed','wrong','exception','skip','anomaly']);
+  assert.deepEqual(rows[0].samples.map(s=>s.runner.verdict.counts?.pass??s.runner.verdict.reason),
+    [15,14,'candidate-failed','tests-invalid','tests-invalid','mutation-invalid']);
+  for(const {runner:r} of rows[0].samples){
+    assert.equal(r.binding.purpose,'acceptance-calibration');
+    assert.ok(r.container.released&&r.stop.localClosed&&r.stop.external==='settled'&&r.cacheUnchanged&&r.sourceUnchanged);
+  }
+  const {digest,...body}=proof;
+  const changed={...body,planDigest:'0'.repeat(64)};
+  assert.equal(policy.calibrationIntact({...changed,digest:canonicalDigest(changed)},'approved','planner'),false);
+  assert.doesNotMatch(JSON.stringify(spec.acceptance),/MUTATED|node:test|\/cache\/|\.trim\(|assert\.equal/);
+});
+
 test('nested assertions count once even when multiple parents report subtestsFailed',docker,async t=>{
   const {verify}=fixture(t);
   const nested=`
@@ -185,6 +212,7 @@ test('formatted note',async()=>{
   assert.equal(onlyHelper.record.pass,false);
   const incorrect=await verify(indirect,"\nexport function formatRunTime(){return 'wrong';}");
   assert.equal(incorrect.runner.verdict.counts,null);
+  assert.equal(incorrect.record.rows[0].issue,'candidate-failed');
   assert.equal(incorrect.record.pass,false);
 });
 
@@ -222,7 +250,9 @@ test('no score for untrusted output, missing tests, skipped cases, errors or a b
   ]){
     const {record,runner}=await verify(...params);
     assert.equal(record.pass,false,name);
-    assert.equal(record.category,'implementation',name);
+    assert.equal(record.category,name==='throw instead of assertion'?'acceptance-plan':'implementation',name);
+    assert.equal(record.rows[0].issue,name==='throw instead of assertion'?'mutation-invalid':
+      name==='tampered candidate'?'candidate-failed':'tests-invalid',name);
     assert.equal(runner.verdict.counts,null,name);
     assert.equal(record.rows[0].failedChecks,undefined,name);
     assert.doesNotMatch(JSON.stringify(policy.reviewData(record).checks),/diagnostic|MUTATED|private/);
