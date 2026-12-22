@@ -38,7 +38,7 @@ export function goalOutcome(run){
   const record=acceptance?.record;
   const completed=state==='completed',held=state==='held';
   const edit=run.folderAccess==='edit'&&stages.some(s=>s.role==='worker'&&
-    (!s.permission||s.permission.operations?.includes('LORD経由のファイル作成・編集')));
+    (!s.permission||s.permission.operations?.some(operation=>['LORD経由のファイル作成・編集','LORD経由の指定ファイルの更新'].includes(operation))));
   const target=edit?'対象フォルダのファイルを直接更新します。別のリポジトリへの自動反映は行いません。':'';
   // A run can have at most one goal-delivery receipt. Unknown is not zero.
   let status='',next='',delivery=null;

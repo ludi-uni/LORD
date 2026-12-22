@@ -5,12 +5,13 @@ const here=path.dirname(fileURLToPath(import.meta.url)), adapter=path.join(here,
 // Opt-in only: one immediate retry, then two brief waits. Never rerun fn().
 const commitDelays=[0,5,10];
 const commitWait=new Int32Array(new SharedArrayBuffer(4));
-function commit(db,retryBusyCommit){
+function commit(db,retryBusyCommit,commitStats){
  for(let i=0;;i++){
   try{return db.exec('COMMIT')}
   catch(error){
    if(!retryBusyCommit||i>=commitDelays.length||error.code!=='ERR_SQLITE_ERROR'||
       error.errcode!==5||db.isTransaction!==true)throw error;
+   if(commitStats)commitStats.busyRetries=i+1;
    if(commitDelays[i])Atomics.wait(commitWait,0,0,commitDelays[i]);
   }
  }
@@ -19,12 +20,12 @@ export function dispatch(p,mode,start){ let r=spawnSync(process.execPath,['--per
 export class Core{
  constructor(root){this.root=root;fs.mkdirSync(root,{recursive:true});this.db=new DatabaseSync(path.join(root,'state.sqlite'));this.db.exec(`PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,body TEXT,approval TEXT,approvedAt INTEGER,approver TEXT,waitUntil INTEGER,due INTEGER,state TEXT,n INTEGER DEFAULT 0);CREATE TABLE IF NOT EXISTS attempts(a TEXT PRIMARY KEY,j TEXT,p TEXT,state TEXT,raw TEXT,proof TEXT,externalRef TEXT);CREATE TABLE IF NOT EXISTS slot(k INTEGER PRIMARY KEY CHECK(k=1),a TEXT);CREATE TABLE IF NOT EXISTS resourceProof(a TEXT PRIMARY KEY,ended TEXT,settled TEXT,areaEnded TEXT);CREATE TABLE IF NOT EXISTS inbox(j TEXT,kind TEXT,digest TEXT,PRIMARY KEY(j,kind));`)}
  q(s,...v){return this.db.prepare(s).get(...v)} u(s,...v){return this.db.prepare(s).run(...v)}
- tx(fn,{retryBusyCommit=false}={}){
+ tx(fn,{retryBusyCommit=false,commitStats}={}){
   const db=this.db;
   db.exec('BEGIN IMMEDIATE');
   try{
    const value=fn();
-   commit(db,retryBusyCommit);
+   commit(db,retryBusyCommit,commitStats);
    return value;
   }catch(error){
    if(db.isTransaction)db.exec('ROLLBACK');

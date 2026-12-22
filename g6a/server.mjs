@@ -94,6 +94,10 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   serve({hostname:'127.0.0.1',port,fetch:app.fetch},()=>{
     core.desktop?.start();
     core.projectOrchestration?.recoverInterrupted();
+    // Best effort at start-up; the next Devin call repeats it before sending.
+    if(b2)void import('./orchestration-cli.mjs').then(cli=>cli.releaseInterruptedCli())
+      .then(({remaining})=>{if(remaining)console.error('中断した Devin 呼び出しの後片付けが '+remaining+' 件残っています。');})
+      .catch(()=>console.error('中断した Devin 呼び出しの後片付けを確認できませんでした。'));
     console.log(access?origin+'  Cloudflare Access':origin+'  一回限りのペアリングコード: '+code);
     if(core.desktop&&process.argv[2]==='--startup-browser'){
       void windowsCommand('OpenAccess',[origin]).catch(()=>console.error('LORD の公開 URL を開けませんでした。'));

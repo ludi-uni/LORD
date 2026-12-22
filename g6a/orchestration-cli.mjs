@@ -2,12 +2,14 @@ import {spawn} from 'node:child_process';
 import {stat,writeFile,realpath,mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {randomUUID} from 'node:crypto';
+import {randomUUID,createHash} from 'node:crypto';
 
 import {restrictions} from '../g3b/l1-config.mjs';
 import {withNormalDevinWorkspace} from './normal-devin-workspace.mjs';
+import {isolateDevin,releaseInterruptedDevin,requestOwner} from './devin-isolation.mjs';
+import {confirmEmptyDevinResponse,continuesDevinModel,diagnosesDevinModel,findEmptyDevinResponse,confirmContinuedDevinResponse} from './devin-empty-response.mjs';
 import {resolveCodexRuntime} from './codex-runtime.mjs';
-import {invokeCodexReview} from './codex-review-transport.mjs';
+import {invokeCodexTurn} from './codex-review-transport.mjs';
 
 export const cliCatalog=[
   {id:'codex',label:'Codex',command:'codex',destination:'OpenAI / Codex (gpt-6.2-sol)'},
@@ -83,6 +85,14 @@ async function configuration(id,env){
   }
   const binary=await resolveCliPath(id,{env});return binary?{home,binary}:null;
 }
+export async function releaseInterruptedCli(env=process.env){
+  const home=cliProfile('devin',env);
+  if(!home)return {released:0,remaining:0};
+  try{if(!(await stat(home)).isDirectory())return {released:0,remaining:0};}
+  catch(error){if(error.code==='ENOENT')return {released:0,remaining:0};throw error;}
+  const release=await acquireRuntime(runtimeKey(home));
+  try{return await releaseInterruptedDevin(home);}finally{release();}
+}
 export async function cliAvailable(id,{env=process.env}={}){
   try{return entries.has(id)&&!!await configuration(id,env);}catch{return false;}
 }
@@ -105,9 +115,10 @@ export async function withCatalogProfile(id,read){
   try{return await read(await projectRuntime(id,config,{refresh:true}));}
   finally{release();}
 }
-const denyDevin=['read','edit','grep','glob','exec','Read(/**)','Write(/**)','Fetch(https://*/*)','Fetch(http://*/*)','mcp__*'];
+const disabledDevinTools=['read','edit','grep','glob','exec','find_file_by_name','skill','search_skills','write','list_dir','search_web','read_url_content'];
+const denyDevin=[...disabledDevinTools,'Read(/**)','Write(/**)','Fetch(https://*/*)','Fetch(http://*/*)','mcp__*'];
 const denyAgy=['read_file','write_file','read_url','execute_url','command','mcp'].map(action=>action+'(*)');
-export async function cliRequest(id,prompt,cwd,home,model=null,qualificationCall=null,callSessionId=null,diagnostic=false,structuredUsage=false,independentReview=false){
+export async function cliRequest(id,prompt,cwd,home,model=null,qualificationCall=null,callSessionId=null,diagnostic=false){
   if(model!==null&&(typeof model!=='string'||!model||model.startsWith('-')||model.trim()!==model||/[\u0000-\u001f\u007f]/.test(model)))throw Error('モデル名を確認してください。');
   const selection=model===null?[]:['--model',model];
   if(id==='codex'){
@@ -115,25 +126,26 @@ export async function cliRequest(id,prompt,cwd,home,model=null,qualificationCall
     const flags=[...restrictions],at=flags.indexOf('cli_auth_credentials_store="keyring"');
     if(at<1||flags[at-1]!=='-c')throw Error('Codexの設定を確認してください。');
     flags.splice(at-1,2);
-    if(independentReview)return {reviewFlags:flags,model:model??'gpt-6.2-sol'};
-    return {args:['exec','--ephemeral','--ignore-user-config','--ignore-rules','--skip-git-repo-check',...(structuredUsage?['--json']:[]),
-      ...flags,'-c','model_provider="openai"','--model',model??'gpt-6.2-sol','--color','never','-'],input:prompt};
+    // Every project Codex dispatch uses the R42 ephemeral app-server receipt path.
+    return {turnFlags:flags,model:model??'gpt-6.2-sol'};
   }
   if(id==='claude')return {args:[...selection,...(diagnostic?['--session-id',callSessionId??randomUUID()]:[]),'--print','--output-format',diagnostic?'json':'text','--input-format','text','--safe-mode','--restricted','--tools','','--permission-mode','plan','--permission-prompts','none','--strict-mcp-config','--disable-slash-commands','--no-session-persistence'],input:prompt};
   if(id==='qoder')return {args:[...selection,'--config-dir',home,'--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--permission-mode','dont_ask','--no-session-persistence','--tools','','--print','--input-format','text','--output-format','text'],input:prompt};
   if(id==='agy')return {args:[...selection,'--mode','plan','--disable-slash-commands','--settings',JSON.stringify({permissions:{deny:denyAgy}}),'--input-format','stream-json','--output-format','stream-json'],input:JSON.stringify({event:'user',message:{content:prompt}})+'\n'};
   if(id==='devin'){
     if(qualificationCall!==null&&(![1,2].includes(qualificationCall)||model!=='swe-2-medium'))throw Error('合成試験の呼び出し条件を確認してください。');
-    const privateDir=qualificationCall===null?await mkdtemp(path.join(tmpdir(),'lord-devin-request-')):cwd;
+    const temporary=qualificationCall===null||process.platform==='win32';
+    const privateDir=temporary?await mkdtemp(path.join(tmpdir(),'lord-devin-request-')):cwd;
     const suffix=qualificationCall===null?'':'-'+qualificationCall;
     const file=path.join(privateDir,'task'+suffix+'.txt'),config=path.join(privateDir,'devin'+suffix+'.json');
     const imports=['agents_standard','cursor','windsurf','claude','copilot','codex','kiro','opencode','zed','cloud'];
     try{
-      await writeFile(config,JSON.stringify({version:1,subagents_enabled:false,permission_mode:'auto',permissions:{deny:denyDevin},read_config_from:Object.fromEntries(imports.map(k=>[k,false]))}),{flag:'wx',mode:0o600});
+      if(temporary){const [name,owner]=requestOwner(home);await writeFile(path.join(privateDir,name),owner,{flag:'wx',mode:0o600});}
+      await writeFile(config,JSON.stringify({version:1,subagents_enabled:false,disabled_tools:disabledDevinTools,permission_mode:'auto',permissions:{deny:denyDevin},read_config_from:Object.fromEntries(imports.map(k=>[k,false]))}),{flag:'wx',mode:0o600});
       await writeFile(file,prompt,{flag:'wx',mode:0o600});
-      return {args:[...selection,'--config',config,'--process-model','in-process','--respect-workspace-trust','true','--prompt-file',file,'--print'],input:'',cleanup:qualificationCall===null?()=>rm(privateDir,{recursive:true,force:true}):undefined};
+      return {args:[...selection,'--config',config,'--process-model','in-process','--respect-workspace-trust','true','--prompt-file',file,'--print'],input:'',cleanup:temporary?()=>rm(privateDir,{recursive:true,force:true}):undefined};
     }catch(error){
-      if(qualificationCall===null)await rm(privateDir,{recursive:true,force:true});
+      if(temporary)await rm(privateDir,{recursive:true,force:true});
       throw error;
     }
   }
@@ -157,6 +169,7 @@ export function parseClaudeResult(text,expectedSessionId=null){
   const providerReportedCostUsdEstimate=safeNumber(value.total_cost_usd);
   return {text:value.result,diagnostic:{receivedStructuredFinalResult:true,...(sessionId?{providerSessionId:sessionId}:{}),...(model?{providerModel:model}:{}),...(Object.keys(usage).length?{providerUsage:usage}:{}),...(providerReportedCostUsdEstimate!==undefined?{providerReportedCostUsdEstimate,providerCostLabel:'provider-reported estimate; not verified billed amount'}:{})}};
 }
+// Only for archived exec JSONL. Live project dispatches require phase-bearing turn events.
 export function parseCodexExecResult(text){
   let rows;try{rows=text.split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line));}catch{throw Error('Codexの構造化完了結果を確認できません。');}
   if(!rows.length||rows.at(-1)?.type!=='turn.completed'||rows.filter(row=>row?.type==='turn.completed').length!==1||
@@ -185,9 +198,21 @@ export function childEnvironment(id,home){
   if(id==='claude')env.CLAUDE_CONFIG_DIR=home;
   return env;
 }
-export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=null,normalProjectId,normalWorkspaceIdentity,onDiagnostic,onUsage,onBeforeContact,onContact,spawnProcess=spawn,independentReview=false}={}){
+// Diagnosis may cover more models than the separately approved paid continuation.
+export function markEmptyDevinReply(error,call,find=findEmptyDevinResponse){
+  if(error.devinCode!=='process-failure'||!diagnosesDevinModel(call.model))return error;
+  const empty=find(call);
+  if(empty){error.devinCode='provider-empty';error.emptyDevin=empty;}
+  return error;
+}
+export const mayContinueDevin=(error,model,onDevinContinuation)=>continuesDevinModel(model)&&
+  error?.devinCode==='provider-empty'&&!!error.emptyDevin&&typeof onDevinContinuation==='function';
+export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=null,normalProjectId,normalWorkspaceIdentity,instructionOnly=false,onDiagnostic,onUsage,onCodexObservation,onBeforeContact,onContact,onDevinContinuation,spawnProcess=spawn}={}){
   const normalWorkspace=normalProjectId!==undefined;
   if(!entries.has(id)||(!normalWorkspace&&!path.isAbsolute(cwd))||normalWorkspace&&(id!=='devin'||qualificationCall!==null||!normalWorkspaceIdentity)||typeof prompt!=='string'||!prompt.trim())throw Error('CLIの要求を確認してください。');
+  if(id==='codex'&&signal?.aborted){
+    try{onCodexObservation?.({code:signal.reason?.name==='TimeoutError'?'timeout':'aborted',usageState:'unavailable'});}catch{/* Observers cannot alter the verdict. */}
+  }
   signal?.throwIfAborted();
   const config=await configuration(id,process.env);if(!config)throw Error('CLIの登録と専用の認証設定を確認してください。');
   const run=async workingDirectory=>{
@@ -196,18 +221,26 @@ export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=nu
     const claudeDiagnostic=id==='claude'&&typeof onDiagnostic==='function';
     const claudeStructured=id==='claude'&&(claudeDiagnostic||structuredUsage);
     const claudeSessionId=claudeStructured?randomUUID():null;
-    const request=await cliRequest(id,prompt,workingDirectory,config.home,model,qualificationCall,claudeSessionId,claudeStructured,structuredUsage,independentReview);
-    if(request.reviewFlags)return invokeCodexReview({binary,flags:request.reviewFlags,cwd:workingDirectory,env,signal,
-      model:request.model,prompt,onBeforeContact,onContact,spawnProcess,onUsage:usage=>usageReport(onUsage,usage)});
+    const request=await cliRequest(id,prompt,workingDirectory,config.home,model,qualificationCall,claudeSessionId,claudeStructured);
+    if(request.turnFlags)return invokeCodexTurn({binary,flags:request.turnFlags,cwd:workingDirectory,env,signal,
+      model:request.model,prompt,instructionOnly:instructionOnly===true,onBeforeContact,onContact,spawnProcess,onUsage:usage=>usageReport(onUsage,usage),onCodexObservation});
+    let isolation;
     try{
       const {args,input}=request;
+      if(id==='devin'&&process.platform==='win32'){
+        isolation=await isolateDevin({binary,home:config.home,cwd:workingDirectory,
+          config:args[args.indexOf('--config')+1],env,signal});
+      }
       // The caller rechecks approval immediately after it owns the shared
       // profile and before a child is created. A revoked queued request never
       // reaches the native CLI. Once this point passes, conservatively record
       // that dispatch might happen, including a synchronous spawn failure.
       signal?.throwIfAborted();onBeforeContact?.();signal?.throwIfAborted();onContact?.();
-      const output=await new Promise((resolve,reject)=>{
-        const child=spawnProcess(binary,args,{cwd:workingDirectory,env,signal,shell:false,windowsHide:true,stdio:['pipe','pipe','pipe']});
+      let output;
+      const launchMs=Date.now(); // The continuation is checked against the same call window.
+      try{output=await new Promise((resolve,reject)=>{
+        const child=spawnProcess(isolation?.broker??binary,isolation?[...isolation.prefix,...args]:args,
+          {cwd:workingDirectory,env:isolation?.env??env,signal,shell:false,windowsHide:true,stdio:['pipe','pipe','pipe']});
         let report=()=>{};
         const abortOutcome=()=>signal?.aborted?(signal.reason?.name==='TimeoutError'?'timeout':'abort'):null;
         const onAbort=()=>{report({event:'aborted',localOutcome:abortOutcome()??'abort',receivedStructuredFinalResult:false});};
@@ -223,7 +256,18 @@ export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=nu
         child.once('close',(code,closeSignal)=>{
           if(signal)signal.removeEventListener('abort',onAbort);
           const localOutcome=abortOutcome()??(overflow?'output-limit':'close');
-          if(code!==0||overflow||processError){report({event:'closed',localOutcome,exitCode:code??null,closeSignal:closeSignal??null,receivedStructuredFinalResult:false});reject(Error('CLIが正常終了しませんでした。'));return;}
+          if(code!==0||overflow||processError){
+            report({event:'closed',localOutcome,exitCode:code??null,closeSignal:closeSignal??null,receivedStructuredFinalResult:false});
+            const error=Error('CLIが正常終了しませんでした。');
+            if(isolation){
+              error.devinCode=overflow?'output-limit':code===123?'call-timeout':code===124?'broker-release':code===125?'broker-failure':'process-failure';
+              // A terminal empty response is still a failed call. No recovery
+              // from private reasoning, automatic replay or synthetic answer.
+              if(normalWorkspace&&code!==null&&!closeSignal&&!processError&&!signal?.aborted)
+                markEmptyDevinReply(error,{home:config.home,cwd:workingDirectory,prompt,model,startedAt:launchMs,endedAt:Date.now()});
+            }
+            reject(error);return;
+          }
           const result=Buffer.concat(chunks).toString('utf8');
           if(claudeStructured){
             try{const parsed=parseClaudeResult(result,claudeSessionId);report({event:'closed',localOutcome,exitCode:code,closeSignal:closeSignal??null,...parsed.diagnostic});resolve(result);}
@@ -231,8 +275,39 @@ export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=nu
           }else resolve(result);
         });
         try{signal?.throwIfAborted();child.stdin.end(input);}catch(error){child.kill();}
-      });
-      if(id==='codex'&&structuredUsage){const parsed=parseCodexExecResult(output);usageReport(onUsage,{model:undefined,...parsed.usage});return parsed.text;}
+      });}catch(error){
+        if(!(id==='devin'&&normalWorkspace&&mayContinueDevin(error,model,onDevinContinuation)))throw error;
+        const continuationPrompt='前の工程では最終回答が空でした。前の履歴を使い、今回の工程で必要な最終回答だけを直ちに提出してください。新しい調査・ツール操作・本文の再送は行わないでください。';
+        const continuationFile=path.join(path.dirname(args[args.indexOf('--config')+1]),'continue.txt');
+        await writeFile(continuationFile,continuationPrompt,{flag:'wx',mode:0o600});
+        const at=args.indexOf('--prompt-file');
+        if(at<0||args.at(-1)!=='--print')throw error;
+        const resumedArgs=[...args.slice(0,at),'--resume',error.emptyDevin.sessionId,'--prompt-file',continuationFile,'--print'];
+        const detail={sessionDigest:error.emptyDevin.sessionDigest,promptDigest:createHash('sha256').update(continuationPrompt,'utf8').digest('hex')};
+        signal?.throwIfAborted();onBeforeContact?.();onDevinContinuation(detail);signal?.throwIfAborted();
+        const continuationStarted=Date.now();
+        output=await new Promise((resolve,reject)=>{
+          const child=spawnProcess(isolation?.broker??binary,isolation?[...isolation.prefix,...resumedArgs]:resumedArgs,
+            {cwd:workingDirectory,env:isolation?.env??env,signal,shell:false,windowsHide:true,stdio:['pipe','pipe','pipe']});
+          const chunks=[];let bytes=0,overflow=false,processError=null;
+          child.stdout.on('data',chunk=>{bytes+=chunk.length;if(bytes<=1048576)chunks.push(chunk);else if(!overflow){overflow=true;child.kill();}});
+          child.stderr.resume();child.stdin.on('error',()=>{});child.once('error',err=>{processError=err;});
+          child.once('close',(code,closeSignal)=>{
+            // An exception inside this event would end the whole LORD process.
+            try{
+              const refuse=(message,devinCode)=>reject(Object.assign(Error(message),{devinCode}));
+              if(code!==0||overflow||processError||closeSignal)return refuse('Devinの継続回答を確認できません。','continuation-failure');
+              const result=Buffer.concat(chunks).toString('utf8');
+              if(!result.trim()||!confirmContinuedDevinResponse({home:config.home,cwd:workingDirectory,prompt,continuationPrompt,
+                sessionId:error.emptyDevin.sessionId,startedAt:launchMs,endedAt:Date.now(),result}))
+                return refuse('Devinの継続回答を照合できません。','continuation-unconfirmed');
+              resolve(result);
+            }catch(cause){reject(cause);}
+          });
+          try{child.stdin.end('');}catch(err){child.kill();reject(err);}
+        });
+        usageReport(onUsage,{model:'swe-2-1',continuation:true});
+      }
       if(id==='claude'&&claudeStructured){
         const parsed=parseClaudeResult(output,claudeSessionId),usage=parsed.diagnostic.providerUsage??{};
         usageReport(onUsage,{model:parsed.diagnostic.providerModel,inputTokens:usage.input_tokens,outputTokens:usage.output_tokens,
@@ -240,7 +315,17 @@ export async function invokeCli(id,prompt,{cwd,signal,model,qualificationCall=nu
         return parsed.text;
       }
       return cliResult(id,output,{diagnostic:false});
-    }finally{await request.cleanup?.();}
+    }finally{
+      try{await isolation?.cleanup();}
+      catch{throw Object.assign(Error('隔離権限の解除を確認できません。'),{devinCode:'release-check'});}
+      finally{
+        try{await request.cleanup?.();}
+        catch(error){
+          if(!isolation)throw error;
+          throw Object.assign(Error('一時領域の削除を確認できません。'),{devinCode:'scratch-cleanup'});
+        }
+      }
+    }
   };
   const release=await acquireRuntime(runtimeKey(config.home),signal);
   try{

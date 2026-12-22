@@ -53,6 +53,19 @@ function SentStage({stage}){
   </li>;
 }
 
+function CodexFailure({failure}){
+  const {role,iteration,contacted,usageState,reason,inputTokens,outputTokens,cachedInputTokens}=failure;
+  return <div className="notice">
+    <strong>Codex　{names[role]}{iteration>1?'（第'+iteration+'周）':''}　{contacted?'応答未確認':'送信前に停止'}</strong>
+    <p>{reason}</p>
+    {contacted&&(usageState==='unavailable'?<p>この呼び出しの使用量は不明です。</p>:<>
+      <p>{usageState==='reported'?'接続先が報告した使用量':'途中で観測した使用量（合計には含めません）'}　
+        入力 {count(inputTokens)} ／ 出力 {count(outputTokens)} トークン
+        {cachedInputTokens!=null&&'（入力のうちキャッシュ '+count(cachedInputTokens)+'）'}</p>
+    </>)}
+  </div>;
+}
+
 export function ProjectSpendingSummary({run}){
   const stats=run.spending;
   if(!stats)return null;
@@ -70,11 +83,13 @@ export function ProjectSpendingSummary({run}){
     {stats.candidate&&<p role="status">保留時に候補の利用枠を確認できました。送信するには作業状況を確認し、担当設定を変更して新しい依頼を承認してください。</p>}
     {stats.stop?.alternativeStatus&&!stats.candidate&&<p>代替候補の利用条件または現在の設定を確認できません。送信していません。</p>}
     {!draft&&<>
-      <p>呼び出し {stats.calls} 回 ／ 応答 {stats.responses} 回 ／ 応答未確認 {stats.unresolved} 回</p>
+      <p>呼び出し {stats.calls} 回 ／ 応答 {stats.responses} 回 ／ 応答未確認 {stats.unresolved} 回{stats.emptyResponses>0&&' ／ 空の応答 '+stats.emptyResponses+' 回'}</p>
       {stats.calls>0&&<>
-        <p>観測トークン　入力 {count(stats.inputTokens)} ／ 出力 {count(stats.outputTokens)}</p>
+        <p>観測トークン　入力 {count(stats.inputTokens)} ／ 出力 {count(stats.outputTokens)}
+          {stats.cachedInputTokens!=null&&'（入力のうちキャッシュ '+count(stats.cachedInputTokens)+'）'}</p>
         <p>推定料金 {dollars(stats.estimatedUSD)} ／ 確定請求額 不明</p>
       </>}
+      {stats.codexFailures?.map(failure=><CodexFailure key={failure.role+'-'+failure.iteration} failure={failure}/>)}
       {stats.unknowns.map(reason=><p className="muted" key={reason}>{reason}</p>)}
       {changes.length>0&&<details><summary>操作を記録した変更（{changes.length}件）</summary>
         <ul>{changes.map(path=><li key={path}><code>{path}</code></li>)}</ul></details>}

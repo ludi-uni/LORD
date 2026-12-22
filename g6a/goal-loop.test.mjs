@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {GoalLoopError,GOAL_MAX_ITERATIONS,GOAL_DEFAULT_MODEL_CALLS,decodePlanEnvelope,goalPlanPrompt,goalPlanCorrectionPrompt,parseGoalPlan,goalReviewPrompt,parseGoalReview,nextGoalDecision} from './goal-loop.mjs';
+import {GoalLoopError,GOAL_DESCRIPTION_BYTES,GOAL_MAX_ITERATIONS,GOAL_DEFAULT_MODEL_CALLS,decodePlanEnvelope,goalPlanPrompt,goalPlanCorrectionPrompt,parseGoalPlan,parseGoalPlanCorrection,goalReviewPrompt,goalReviewCorrectionPrompt,parseGoalReview,nextGoalDecision} from './goal-loop.mjs';
 
 const read={path:'README.md',digest:'a'.repeat(64)};
 const fileEvidence={kind:'read',...read};
@@ -12,6 +12,105 @@ test('goal plan only accepts granted stable capabilities',()=>{
  assert.deepEqual(parseGoalPlan(plan,{grantedOperations:['list','read']}),{criteria:[{id:'readme',description:'README is checked',evidence:'read',requiredOperations:['read']}],capabilities:['list','read'],ownerDecision:{needed:false}});
  assert.throws(()=>parseGoalPlan(plan,{grantedOperations:['read']}),error=>error instanceof GoalLoopError&&error.code==='unsupported-capability');
  assert.throws(()=>parseGoalPlan(JSON.stringify({...JSON.parse(plan),capabilities:['move']}),{grantedOperations:['list','read']}),error=>error.code==='unsupported-capability');
+});
+
+test('measures decoded UTF-8 before trimming and accepts the exact boundary',()=>{
+ const permissions={grantedOperations:['list','read']};
+ for(const length of [799,800,801]){
+   const v=JSON.parse(plan);
+   v.criteria[0].description='日'.repeat(265)+'💻'+' '.repeat(length-799);
+   const escaped=JSON.stringify(v).replaceAll('日','\\u65e5').replace('💻','\\ud83d\\udcbb');
+   if(length===801)assert.throws(()=>parseGoalPlan(escaped,permissions),
+     e=>e.descriptionOverflows?.[0].bytes===801&&e.descriptionOverflows[0].id==='readme');
+   else assert.equal(parseGoalPlan(escaped,permissions).criteria.length,1);
+ }
+});
+
+test('an owner stop survives even if a different criterion has invalid fields',()=>{
+ const original=JSON.parse(plan);
+ original.criteria[0].description='';
+ original.ownerDecision={needed:true,reason:'先に判断が必要'};
+ const previousReply=JSON.stringify(original),grantedOperations=['read','list'];
+ let error;try{parseGoalPlan(previousReply,{grantedOperations});}catch(e){error=e;}
+ assert.throws(()=>parseGoalPlanCorrection(plan,{previousReply,error,grantedOperations}),e=>e.code==='invalid-owner-decision');
+});
+
+test('ordinary correction can populate a missing criterion without changing an existing valid ID',()=>{
+ const previousReply=JSON.stringify({...JSON.parse(plan),criteria:[]}),grantedOperations=['read','list'];
+ let error;try{parseGoalPlan(previousReply,{grantedOperations});}catch(e){error=e;}
+ assert.equal(parseGoalPlanCorrection(plan,{previousReply,error,grantedOperations}).criteria[0].id,'readme');
+});
+
+test('diagnoses every overflow even when the plan also needs a correction to its evidence',()=>{
+ const long='日'.repeat(267);
+ const initial={action:'goal-plan',criteria:[
+  {id:'scope',description:long,evidence:'list',requiredOperations:[]},
+  {id:'proof',description:long+'Z',evidence:'read',requiredOperations:['read']}
+ ],capabilities:['read','list'],ownerDecision:{needed:false}};
+ const previousReply=JSON.stringify(initial),grantedOperations=['read','list'];
+ let error;try{parseGoalPlan(previousReply,{grantedOperations});}catch(e){error=e;}
+ assert.deepEqual(error.descriptionOverflows,[{id:'scope',bytes:801,limit:800},{id:'proof',bytes:802,limit:800}]);
+ assert.match(error.message,/一覧確認/);
+ const v=structuredClone(initial);
+ v.criteria[0].requiredOperations=['list'];v.criteria[0].description='範囲を確認';v.criteria[1].description='本文を照合';
+ const corrected=parseGoalPlanCorrection(JSON.stringify(v),{previousReply,error,grantedOperations});
+ assert.equal(corrected.criteria[1].originalRequirement,long+'Z');
+ v.criteria[1].evidence='worker-output';v.criteria[1].requiredOperations=[];
+ assert.throws(()=>parseGoalPlanCorrection(JSON.stringify(v),{previousReply,error,grantedOperations}));
+});
+
+test('description overflow reports every measured criterion without accepting the plan',()=>{
+ const long='要件'.repeat(401),short='確認できる条件';
+ const source={action:'goal-plan',criteria:[
+  {id:'first',description:long,evidence:'read',requiredOperations:['read']},
+  {id:'second',description:long+'x',evidence:'read',requiredOperations:['read']},
+  {id:'third',description:short,evidence:'read',requiredOperations:['read']}
+ ],capabilities:['read'],ownerDecision:{needed:false}};
+ let error;try{parseGoalPlan(JSON.stringify(source),{grantedOperations:['read']});}catch(caught){error=caught;}
+ assert.equal(GOAL_DESCRIPTION_BYTES,800);
+ assert.equal(error.code,'invalid-criteria');
+ assert.deepEqual(error.descriptionOverflows,[
+  {id:'first',bytes:Buffer.byteLength(long),limit:800},
+  {id:'second',bytes:Buffer.byteLength(long+'x'),limit:800}
+ ]);
+ assert.match(error.message,new RegExp('first.*'+Buffer.byteLength(long)));assert.match(error.message,new RegExp('second.*'+Buffer.byteLength(long+'x')));assert.doesNotMatch(error.message,/要件/);
+});
+
+test('length correction keeps host originals and frozen plan structure',()=>{
+ const original='要件'.repeat(401),previous={action:'goal-plan',criteria:[
+  {id:'first',description:original,evidence:'read',requiredOperations:['read']},
+  {id:'second',description:'unchanged',evidence:'list',requiredOperations:['list']}
+ ],capabilities:['list','read'],ownerDecision:{needed:false}};
+ const previousReply=JSON.stringify(previous);
+ let error;try{parseGoalPlan(previousReply,{grantedOperations:['list','read']});}catch(caught){error=caught;}
+ const corrected={...previous,criteria:[
+  {...previous.criteria[0],description:'要件を満たすことを検証する'},
+  {...previous.criteria[1]}
+ ]};
+ const parsed=parseGoalPlanCorrection(JSON.stringify(corrected),{grantedOperations:['list','read'],previousReply,error});
+ assert.equal(parsed.criteria[0].originalRequirement,original);
+ assert.equal(parsed.criteria[1].originalRequirement,undefined);
+ for(const changed of [
+  {...corrected,criteria:[{...corrected.criteria[0],evidence:'worker-output',requiredOperations:[]},corrected.criteria[1]]},
+  {...corrected,criteria:[corrected.criteria[0]]},
+  {...corrected,ownerDecision:{needed:true,reason:'new decision'}}
+ ])assert.throws(()=>parseGoalPlanCorrection(JSON.stringify(changed),{grantedOperations:['list','read'],previousReply,error}),e=>e.code==='invalid-criteria');
+ const retry=goalPlanCorrectionPrompt({task:'x',grantedOperations:['list','read'],error,previousReply});
+ assert.match(retry,/UTF-8.*800バイト/);assert.match(retry,/affected|該当/);
+ assert.match(goalReviewPrompt({criteria:parsed.criteria,observedReads:[read]}),new RegExp(original));
+ assert.match(goalReviewCorrectionPrompt({criteria:parsed.criteria,error:new GoalLoopError('invalid-review','x'),previousReply:'{}'}),new RegExp(original));
+});
+
+test('legacy evidence correction cannot turn a missing prior ID into a new length retry',()=>{
+ const previous=JSON.stringify({action:'goal-plan',criteria:[
+  {id:'first',description:'first requirement',evidence:'worker-output',requiredOperations:['cleanup-status']},
+  {id:'second',description:'second requirement',evidence:'read',requiredOperations:['read']}
+ ],capabilities:['read','cleanup-status'],ownerDecision:{needed:false}});
+ let error;try{parseGoalPlan(previous,{grantedOperations:['read','cleanup-status']});}catch(caught){error=caught;}
+ const reply=JSON.stringify({action:'goal-plan',criteria:[
+  {id:'first',description:'要件'.repeat(401),evidence:'read',requiredOperations:['read']}
+ ],capabilities:['read'],ownerDecision:{needed:false}});
+ assert.throws(()=>parseGoalPlanCorrection(reply,{grantedOperations:['read','cleanup-status'],previousReply:previous,error}),caught=>caught.code==='invalid-criteria'&&!caught.descriptionOverflows&&caught.message.includes('ID'));
 });
 
 test('contradictory evidence names its criterion and produces a bounded correction prompt',()=>{
