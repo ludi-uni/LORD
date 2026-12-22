@@ -25,7 +25,7 @@ export function draftForFolder(draft,binding,stageRoles){
   const keys=Array.isArray(stageRoles)?stageRoles:Object.keys(stageRoles||{});
   const stageAccess={};
   for(const key of keys)stageAccess[key]='none';
-  return {...draft,binding,access:'read',stageAccess,...(draft.stageFileActions?{stageFileActions:{planner:[],worker:[]}}:{})};
+  return {...draft,binding,access:'read',stageAccess,...(draft.reviewFiles!==undefined?{reviewFiles:'',batchReads:false}:{}),...(draft.stageFileActions?{stageFileActions:{planner:[],worker:[]}}:{})};
 }
 
 export function writableProjectRole(role,plannerCanEdit){
@@ -55,7 +55,16 @@ export function projectDraft(stored,project){
     return [role,stageAccess[role]==='edit'&&project.normalPermissionId&&Array.isArray(selected)?[...selected]:[]];
   }));
   return {text:'',access:'edit',...draft,binding,permissionGeneration,recipients,stageAccess,stageFileActions,
+    ...(stored?.reviewFiles!==undefined?{reviewFiles:'',batchReads:false}:{}),
     ...(stored?.alternative?{alternative:undefined}:{})};
+}
+
+export function reviewFileSelection(text,batchReads=false){
+  if(typeof text!=='string')return {};
+  const paths=text.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
+  if(!paths.length||paths.length>32)return {error:'照合するファイルを1～32件指定してください。'};
+  if(new Set(paths).size!==paths.length)return {error:'重複したパスを除いてください。'};
+  return batchReads===true?{paths,batchReads:true}:{paths};
 }
 
 export function pollProjectRuns(refresh,{set=setTimeout,clear=clearTimeout}={}){

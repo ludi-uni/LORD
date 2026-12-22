@@ -9,6 +9,14 @@ const item=(text,phase='final_answer')=>notice('item/completed',{threadId:thread
 const completed=(items=[])=>notice('turn/completed',{threadId:thread,turn:{id:turn,status:'completed',items}});
 const usage=total=>notice('thread/tokenUsage/updated',{threadId:thread,turnId:turn,tokenUsage:{last:{inputTokens:1,outputTokens:2,cachedInputTokens:0},total}});
 function collect(rows){const result=codexReviewResult(thread,turn);for(const row of rows)result.observe(row);return result;}
+function collectEmptyRegistry(rows,options={emptyMcpRegistry:true}){const result=codexReviewResult(thread,turn,options);for(const row of rows)result.observe(row);return result;}
+const registryText=tool=>tool==='list_mcp_resources'?'{"resources":[]}':'{"resourceTemplates":[]}';
+function registryItem(id,tool,status='inProgress',extra={}){
+  const complete=status==='completed';
+  return {type:'mcpToolCall',id,server:'codex',environmentId:null,tool,status,arguments:{},appContext:null,mcpAppUi:null,pluginId:null,readOnlyHint:null,result:complete?{content:[{type:'text',text:registryText(tool)}],structuredContent:null,_meta:null}:null,error:null,durationMs:complete?0:null,startedAtMs:12345,completedAtMs:complete?12345:null,...extra};
+}
+const registryStarted=(id,tool='list_mcp_resources',extra={})=>notice('item/started',{threadId:thread,turnId:turn,item:registryItem(id,tool,'inProgress',extra)});
+const registryCompleted=(id,tool='list_mcp_resources',extra={})=>notice('item/completed',{threadId:thread,turnId:turn,item:registryItem(id,tool,'completed',extra)});
 
 test('collects exactly one explicit final answer after commentary and uses the latest total usage',()=>{
   const result=collect([started(),item('progress','commentary'),usage({inputTokens:5,outputTokens:7,cachedInputTokens:3}),item('independent review','final_answer'),completed()]);
@@ -88,4 +96,62 @@ test('ignores deltas and harmless metadata for the correct turn, but not errors'
   const result=collect([started(),notice('item/completed',{threadId:thread,turnId:turn,item:{id:'user',type:'userMessage'}}),notice('item/completed',{threadId:thread,turnId:turn,item:{id:'reasoning',type:'reasoning'}}),notice('item/agentMessage/delta',{threadId:thread,turnId:turn,delta:'not final'}),notice('thread/name/updated',{threadId:thread}),item('answer'),completed()]);
   assert.equal(result.finish().text,'answer');
   assert.throws(()=>collect([started(),notice('error',{threadId:thread,turnId:turn,error:{message:'failure'}}),item('answer'),completed()]).finish(),{message:'codex-review-result-invalid'});
+});
+
+test('allows only a verified empty built-in MCP registry around the unique final answer',()=>{
+  const answer=item('review complete').params.item;
+  for(const summary of [[],[answer],[registryCompleted('i1').params.item,registryCompleted('i2','list_mcp_resource_templates').params.item,answer]]){
+    const result=collectEmptyRegistry([
+      started(),registryStarted('i1'),registryStarted('i2','list_mcp_resource_templates'),item('checking','commentary'),
+      usage({inputTokens:21696,cachedInputTokens:10743,outputTokens:81}),registryCompleted('i2','list_mcp_resource_templates'),registryCompleted('i1'),
+      item('review complete'),usage({inputTokens:22000,cachedInputTokens:11000,outputTokens:100}),completed(summary)
+    ]);
+    assert.deepEqual(result.finish(),{text:'review complete',usage:{inputTokens:22000,cachedInputTokens:11000,outputTokens:100},phases:['commentary','final_answer']});
+  }
+});
+
+test('does not allow empty-registry MCP calls without the verified-host flag',()=>{
+  const rows=[started(),registryStarted('i1'),registryCompleted('i1'),item('answer'),completed()];
+  for(const options of [{}, {emptyMcpRegistry:false}])assert.throws(()=>collectEmptyRegistry(rows,options).finish(),{message:'codex-review-result-invalid'});
+});
+
+test('empty list recognition never accepts provider content, another operation or a conflicting summary',()=>{
+  const tool='list_mcp_resources',end=registryCompleted('index').params.item;
+  const final=item('answer');
+  for(const extra of [
+    {tool:'read_mcp_resource'},{tool:'list_mcp_resource_templates'},{arguments:{server:'codex'}},{arguments:[]},
+    {environmentId:'unexpected'},{pluginId:'app'},{error:{}},{status:'failed'},{startedAtMs:12344},
+    {durationMs:-1},{completedAtMs:12344},{extraField:'not a receipt'},
+    {result:null},{result:{...end.result,structuredContent:{}}},{result:{...end.result,_meta:{}}},
+    {result:{...end.result,content:[...end.result.content,{type:'text',text:'extra'}]}}
+  ]){
+    const bad=registryCompleted('index',tool,extra);
+    for(const rows of [
+      [started(),registryStarted('index'),bad,final,completed()],
+      [started(),registryStarted('index'),registryCompleted('index'),final,completed([bad.params.item,final.params.item])]
+    ])assert.throws(()=>collectEmptyRegistry(rows).finish(),{message:'codex-review-result-invalid'});
+  }
+});
+
+test('rejects forged, mixed, foreign, open, summarized late, or answerless empty-registry MCP calls',()=>{
+  const final=item('answer');
+  const forged=registryItem('i1','list_mcp_resources','completed',{result:{content:[{type:'text',text:'{"resources":[{"uri":"forged"}]}'}],structuredContent:null,_meta:null}});
+  const cases=[
+    [started(),registryStarted('i1'),notice('item/completed',{threadId:thread,turnId:turn,item:forged}),final,completed()],
+    [started(),registryStarted('i1','list_mcp_resources',{server:'other'}),registryCompleted('i1'),final,completed()],
+    [started(),registryStarted('i1'),registryCompleted('i1','list_mcp_resources',{arguments:{uri:'x'}}),final,completed()],
+    [started(),registryStarted('i1','list_mcp_resources',{appContext:{forged:true}}),registryCompleted('i1'),final,completed()],
+    [started(),registryCompleted('i1'),final,completed()],
+    [started(),registryStarted('i1'),registryStarted('i1'),registryCompleted('i1'),final,completed()],
+    [started(),registryStarted('i1'),notice('item/completed',{threadId:thread,turnId:turn,item:{type:'reasoning',id:'i1'}}),final,completed()],
+    [started(),final,registryStarted('i1'),registryCompleted('i1'),completed()],
+    [started(),registryStarted('i1'),registryCompleted('i2'),final,completed()],
+    [started(),registryStarted('i1'),registryCompleted('i1'),registryCompleted('i1'),final,completed()],
+    [started(),registryStarted('i1'),notice('item/completed',{threadId:'foreign',turnId:turn,item:registryItem('i1','list_mcp_resources','completed')}),final,completed()],
+    [started(),registryStarted('i1'),final,completed()],
+    [started(),registryStarted('i1'),registryCompleted('i1'),final,completed([registryItem('unobserved','list_mcp_resources','completed')])],
+    [started(),registryStarted('i1'),registryCompleted('i1'),final,completed(),registryCompleted('i2')],
+    [started(),registryStarted('i1'),registryCompleted('i1'),completed()]
+  ];
+  for(const rows of cases)assert.throws(()=>collectEmptyRegistry(rows).finish(),{message:'codex-review-result-invalid'});
 });

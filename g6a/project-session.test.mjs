@@ -1,6 +1,25 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {createProjectSession} from './request-ui/project-session.mjs';
+import {createProjectSession,reviewFileSelection} from './request-ui/project-session.mjs';
+
+test('original comparison stays optional and never reuses a selection after permissions or folder change',async()=>{
+  const {projectDraft}=await import('./request-ui/project-session.mjs');
+  const p={roles:{worker:'codex'},folder:{trusted:true,bindingId:'here'},permissionGeneration:1};
+  const chosen={...projectDraft(undefined,p),batchReads:true,reviewFiles:'src/main.mjs\r\n  \n tests/test.mjs '};
+  assert.deepEqual(reviewFileSelection(undefined),{});
+  assert.deepEqual(reviewFileSelection(undefined,true),{});
+  assert.deepEqual(reviewFileSelection(chosen.reviewFiles,chosen.batchReads),{paths:['src/main.mjs','tests/test.mjs'],batchReads:true});
+  assert.deepEqual(reviewFileSelection('only.js','true'),{paths:['only.js']});
+  assert.deepEqual(reviewFileSelection(projectDraft(chosen,p).reviewFiles),{paths:['src/main.mjs','tests/test.mjs']});
+  assert.ok(reviewFileSelection('a\na').error);
+  assert.ok(reviewFileSelection(Array.from({length:33},(_,i)=>String(i)).join('\n')).error);
+  for(const change of [{folder:{trusted:true,bindingId:'other'}},{permissionGeneration:2},{roles:{worker:'other'}}]){
+    const next=projectDraft(chosen,{...p,...change});
+    assert.equal(next.reviewFiles,'');
+    assert.equal(next.batchReads,false);
+    assert.ok(reviewFileSelection(next.reviewFiles).error);
+  }
+});
 
 test('project drafts survive navigation, stay isolated and only clear the submitted revision',()=>{
   const session=createProjectSession();

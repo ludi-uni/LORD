@@ -93,7 +93,7 @@ function compactRegion(before,after){
   return {kind:'edit',hunks,truncated:false};
 }
 
-function compactRepairRegion(before,after){
+export function compactRepairRegion(before,after){
   const region=compactRegion(before,after);
   let offset=0,line=1;
   for(const hunk of region.hunks){

@@ -2,6 +2,7 @@
 // The browser and model supply neither commands nor the baseline or test oracle.
 import {canonicalDigest} from './runner-profile.mjs';
 import {inspectionById,isQualityInspection,isCalibratedInspection,functionInspection,qualityParser} from './inspection-checks.mjs';
+import {GOAL_DESCRIPTION_BYTES} from './goal-loop.mjs';
 import {goalReadMode} from './goal-read-mode.mjs';
 import {loadOracle} from './acceptance-plan.mjs';
 import {verifyChecks,checkedEvidence} from './acceptance-run.mjs';
@@ -58,7 +59,7 @@ export function goalAcceptance({projectId,folderBinding,task,baseline,checks,sto
     requireCheck(isCalibratedInspection(inspection)===!!rule.calibrationCases&&
       (!rule.qualitySteps||inspection?.parser===qualityParser),'独立検査の事前校正を確認してください。');
     requireCheck(/^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(rule.id)&&typeof rule.description==='string'&&
-      !!rule.description.trim()&&Buffer.byteLength(rule.description)<=800&&
+      !!rule.description.trim()&&Buffer.byteLength(rule.description)<=GOAL_DESCRIPTION_BYTES&&
       rule.protection.length===0&&matching(rule.inputs,paths),'検収方法を確認してください。');
     const profile=profiles.resolve(rule.profile);
     if(rule.oracleKind==='tests'&&rule.phase==='test'){

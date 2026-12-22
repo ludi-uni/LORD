@@ -30,7 +30,8 @@ test('Codex preserves only the explicit final answer and never treats a progress
   }
 });
 
-for(const id of ['codex','claude'])test(id+': a normal dispatch returns only final text and safe usage from a fixture process',async t=>{
+test('Claude: a normal dispatch returns only final text and safe usage from a fixture process',async t=>{
+  const id='claude';
   const home=mkdtempSync(join(tmpdir(),'lord-usage-'));
   const keys=['LORD_CLI_'+id.toUpperCase()+'_CONFIG_DIR','LORD_CLI_'+id.toUpperCase()+'_PATH'];
   const previous=keys.map(key=>process.env[key]);
@@ -46,12 +47,10 @@ for(const id of ['codex','claude'])test(id+': a normal dispatch returns only fin
       events.push('spawn');
       assert.equal(binary,process.execPath);
       assert.equal(options.shell,false);
-      const isCodex=id==='codex';
-      assert.equal(isCodex?args.includes('--json'):args[args.indexOf('--output-format')+1]==='json',true);
-      const output=isCodex?[answer('progress','commentary'),answer('done','final_answer'),completed].join('\n'):
-        JSON.stringify({type:'result',subtype:'success',result:'done',is_error:false,usage:{input_tokens:0,output_tokens:3},total_cost_usd:0.001,model:'opus',session_id:args[args.indexOf('--session-id')+1]});
+      assert.equal(args[args.indexOf('--output-format')+1],'json');
+      const output=JSON.stringify({type:'result',subtype:'success',result:'done',is_error:false,usage:{input_tokens:0,output_tokens:3},total_cost_usd:0.001,model:'opus',session_id:args[args.indexOf('--session-id')+1]});
       return spawn(process.execPath,['-e',"process.stdin.resume();process.stderr.write('secret-stderr');process.stdout.write("+JSON.stringify(output)+");"],options);
     }});
   assert.equal(result,'done');assert.deepEqual(events,['check','contact','spawn']);
-  assert.deepEqual(observations,[{inputTokens:0,outputTokens:3,...(id==='claude'?{model:'opus',estimatedUSD:0.001}:{})}]);
+  assert.deepEqual(observations,[{inputTokens:0,outputTokens:3,model:'opus',estimatedUSD:0.001}]);
 });

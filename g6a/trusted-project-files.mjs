@@ -7,7 +7,7 @@ const maxBytes=262144;
 const protectedNames=new Set(['node_modules','request-ui-dist','__pycache__','coverage','codex-home','auth.json']);
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 export class TrustedProjectFileError extends Error {
-  constructor(message,{mutationUncertain=false}={}){super(message);this.mutationUncertain=mutationUncertain;}
+  constructor(message,{mutationUncertain=false,code='refused'}={}){super(message);this.mutationUncertain=mutationUncertain;this.code=code;}
 }
 function fail(message,options){throw new TrustedProjectFileError(message,options);}
 export function trustedRelativeParts(value,empty=false,{allowRootGitIgnore=false}={}){
@@ -19,7 +19,7 @@ export function trustedRelativeParts(value,empty=false,{allowRootGitIgnore=false
     if(!name||name.startsWith('.')||/[<>:"|?*\x00-\x1f\x7f]/.test(name)||/[. ]$/.test(name)||
        /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(name)||protectedNames.has(name.toLowerCase())||
        /(?:credentials?|passwords?|secrets?|private[_-]?key|(?:^|[._-])tokens?(?:[._-]|$))/i.test(name)||
-       /\.(?:pem|key|pfx|p12|sqlite3?(?:-wal|-shm|-journal)?|db(?:-wal|-shm)?)$/i.test(name))fail('保護されたパスは操作できません。');
+       /\.(?:pem|key|pfx|p12|sqlite3?(?:-wal|-shm|-journal)?|db(?:-wal|-shm)?)$/i.test(name))fail('保護されたパスは操作できません。',{code:'protected-path'});
   }
   return parts;
 }
@@ -64,8 +64,28 @@ export function trustedProjectFiles(rootAbsolute,relativeProject){
   checkChain(project);
   if(realpathSync(project)!==project)fail('登録したフォルダの別名は使用できません。');
   const captured={root:{path:root,...identity(directory(root))},project:{path:project,...identity(directory(project))}};
+  // Windows may offer a second, short name for the same entry. The path rule only
+  // sees what was typed, so the name on disk must be the one that was checked.
+  // One answer for every alias-shaped name: it must not reveal what is behind it.
+  function requireOwnNames(parts){
+    const refuse=()=>fail('短縮名などの別名は使用できません。一覧にある名前を指定してください。',{code:'alias'});
+    let parent=project;
+    for(const name of parts){
+      const target=path.join(parent,name);
+      let actual;
+      try{actual=realpathSync.native(target);}
+      catch(error){
+        if(!['ENOENT','ENOTDIR'].includes(error?.code))throw error;
+        if(/~\d/.test(name))refuse();
+        return; // Nothing below a missing entry can be an alias.
+      }
+      if(path.basename(actual).toLowerCase()!==name.toLowerCase())refuse();
+      parent=target;
+    }
+  }
   function resolve(relative,asDirectory=false){
     const parts=partsFor(relative,asDirectory),file=path.join(project,...parts);
+    requireOwnNames(parts);
     checkChain(original);checkChain(asDirectory?file:path.dirname(file));
     if(path.relative(root,realpathSync(original))!==''||!same(identity(directory(root)),captured.root)||!same(identity(directory(project)),captured.project))fail('登録したフォルダが変更されています。');
     return file;
@@ -119,7 +139,14 @@ export function trustedProjectFiles(rootAbsolute,relativeProject){
       if(before===null)linkSync(temp,file); // Atomic publication that cannot replace an existing entry.
       else{
         if(read(relative).digest!==before)fail('保存前にファイルが変更されました。');
-        renameSync(temp,file);
+        try{renameSync(temp,file);}
+        catch(error){
+          // Replacement is atomic. Report a refusal only when the old version is still there.
+          if(['EPERM','EACCES','EBUSY'].includes(error?.code)&&read(relative).digest===before)
+            fail((Number(info(file).mode)&0o200)===0?'対象のファイルは読み取り専用のため、更新できませんでした。変更はされていません。属性の変更は所有者に依頼してください。':
+              '対象のファイルを別のプログラムが使用しているため、更新できませんでした。変更はされていません。',{code:'in-use'});
+          throw error;
+        }
       }
     }finally{
       try{if(same(tempIdentity,identity(info(temp))))unlinkSync(temp);}catch(error){if(error.code!=='ENOENT')throw error;}
