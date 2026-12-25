@@ -362,7 +362,7 @@ function Specifications({data}){
   </>;
 }
 
-export function ProjectWorkspace({project,settings,legacy,onRefresh}){
+export function ProjectWorkspace({project,settings,foldedSettings=settings,legacy,onRefresh}){
   const [tab,setTab]=useState('consultation'),[selected,setSelected]=useState(null),[data,setData]=useState(null),
     [status,setStatus]=useState('loading'),[error,setError]=useState(''),[legacyOpen,setLegacyOpen]=useState(false);
   const latestRead=useRef(0),readNotice=useRef(null);
@@ -383,7 +383,7 @@ export function ProjectWorkspace({project,settings,legacy,onRefresh}){
   },[project.id]);
   useEffect(()=>{const abort=new AbortController();void reload(abort.signal);return()=>abort.abort();},[reload]);
   useEffect(()=>{if(status==='stale')readNotice.current?.focus();},[status]);
-  if(status==='unavailable')return <>{settings}{legacy}</>;
+  if(status==='unavailable')return <>{legacy}{foldedSettings}</>;
   if(status==='loading')return <p role="status">プロジェクトを読み込み中…</p>;
   if(!data)return <Section title={project.name}><ErrorNote error={error}/><button onClick={()=>reload()}>再取得</button></Section>;
   function keyboard(event,index){

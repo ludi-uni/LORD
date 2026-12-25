@@ -9,6 +9,7 @@ import {Core} from '../g2/core.mjs';
 import {projectFolders} from './project-folders.mjs';
 import {buildConnections} from './orchestration-connections.mjs';
 import {migrateOrchestration,projectOrchestration} from './project-orchestration.mjs';
+import {revokedReason} from './stage-run-revocation.mjs';
 import {appFor} from './server.mjs';
 
 function setup(t,extra){
@@ -320,6 +321,55 @@ test('held previews use evidence, suppress private causes and never trust a free
   c.u("insert into orch_stages(run,role,attempt) values(?,'worker','second')",id);
   assert.deepEqual(page().hold,{role:'planner',code:'result-unconfirmed'});
   assert.equal(c.q('select count(*) n from attempts').n,2);
+});
+
+test('request groups agree with their pages, follow the deadline and keep the home view small',t=>{
+  const {c,service,init}=setup(t,[mock('group-fixture',async()=>assert.fail('listing must not invoke a provider'))]);
+  assert.deepEqual(service.overview(),{counts:null,parallel:null,waiting:[],running:[],finished:[],projects:[]});
+  assert.equal(service.listPage({offset:0,query:'',state:''}).counts,null);
+  init();
+  const one=project(service,'closed',['group-fixture']),two=service.registerProject({name:'二つ目',classification:'closed',allowed:one.allowed,roles:one.roles});
+  const ids=[];for(let i=0;i<24;i++)ids.push(service.prepare(i%2?two.id:one.id,{task:(i<12?'甲':'乙')+' '+'文'.repeat(80)+' SECRET-TAIL '+i}).id);
+  const set=(id,state,due)=>c.u('update jobs set state=?,due=coalesce(?,due) where id=?',state,due??null,id);
+  set(ids[0],'held');set(ids[1],'completed');set(ids[2],'running');set(ids[3],'draft',Date.now()-1000);
+  const counts=service.listPage({offset:0,query:'',state:''}).counts;
+  assert.deepEqual(counts,{total:24,waiting:20,expired:1,running:1,held:1,completed:1});
+  for(const [state,id] of [['held',ids[0]],['completed',ids[1]],['running',ids[2]],['expired',ids[3]]])
+    assert.deepEqual(service.listPage({offset:0,query:'',state}).runs.map(run=>run.id),[id],state);
+  const waiting=[0,5,10,15].flatMap(offset=>service.listPage({offset,query:'',state:'waiting'}).runs.map(run=>run.id));
+  assert.deepEqual(waiting,service.listPage({offset:0,query:'',state:'waiting',limit:20}).runs.map(run=>run.id));assert.equal(new Set(waiting).size,20);
+  const searched=service.listPage({offset:0,query:'甲',state:'waiting',limit:20});
+  assert.equal(searched.total,8);assert.deepEqual(searched.counts,{total:12,waiting:8,expired:1,running:1,held:1,completed:1},'tabs count within the search');
+  const anchored=service.listPage({offset:0,query:'',state:'waiting',anchorRunId:ids[4]});
+  assert.equal(anchored.anchorFound,true);assert.ok(anchored.runs.some(run=>run.id===ids[4]));
+  assert.equal(service.listPage({offset:0,query:'',state:'held',anchorRunId:ids[4]}).anchorFound,false);
+  for(const bad of [{state:'draft'},{state:"held' or 1=1"},{state:null},{state:'toString'},{limit:50},{limit:'5'},{other:1}])assert.throws(()=>service.listPage({offset:0,query:'',...bad}),/検索条件/);
+  const home=service.overview();
+  assert.deepEqual(home.counts,counts);assert.equal(home.waiting.length,5);assert.deepEqual(home.running.map(run=>run.id),[ids[2]]);
+  assert.deepEqual(new Set(home.finished.map(run=>run.id)),new Set([ids[0],ids[1]]));
+  assert.deepEqual(new Set(home.projects.map(item=>item.id)),new Set([one.id,two.id]));
+  assert.equal(home.parallel.used,0);
+  assert.deepEqual(home.waiting.map(run=>run.due),home.waiting.map(run=>run.due).toSorted((a,b)=>a-b),'the nearest deadline comes first');
+  // The first request finishes last. Only a leased run records when it stopped.
+  c.u('update orch_runs set created=created-3600000');
+  const now=Date.now(),leased=(id,at)=>{c.u("update orch_runs set contract=json_set(contract,'$.executionLeaseMs',86400000) where id=?",id);c.u("update jobs set state='completed',approvedAt=?,due=? where id=?",at-5000,at,id);};
+  assert.equal(home.finished.find(run=>run.id===ids[0]).endedAt,undefined);
+  for(let i=5;i<11;i++)leased(ids[i],now-60_000*i);
+  leased(ids[4],now-1000);
+  const finished=service.overview().finished;
+  assert.equal(finished[0].id,ids[4]);assert.equal(finished[0].endedAt,now-1000);assert.equal(finished.length,5);
+  // Withdraw a running request, then let its last call end without a known result.
+  const gone=ids[11],at=Date.now();
+  c.u("update orch_runs set contract=json_set(contract,'$.executionLeaseMs',86400000),reason=? where id=?",revokedReason,gone);
+  c.u("update jobs set state='running',approval='x',approvedAt=?,due=? where id=?",at-5000,at+86400000,gone);
+  c.u('update jobs set approval=null where id=?',gone);
+  const withdrawn=c.q('select due from jobs where id=?',gone).due;assert.ok(withdrawn>=at&&withdrawn<at+60_000);
+  c.u("insert into attempts(a,j,p,state,proof) values('gone',?,'worker','unknown','{}')",gone);c.u("insert into orch_stages(run,role,attempt) values(?,'worker','gone')",gone);
+  c.u("update jobs set state='held' where id=?",gone);
+  const row=service.overview().finished[0];
+  assert.deepEqual([row.id,row.endedAt,row.revoked,row.hold.code],[gone,withdrawn,true,'result-unconfirmed']);
+  assert.ok(finished.every(run=>!Object.hasOwn(run,'revoked')));
+  assert.doesNotMatch(JSON.stringify([home,searched]),/SECRET-TAIL/);
 });
 
 test('request list pages across projects and searches full text without returning private tails',t=>{
