@@ -232,9 +232,16 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
   const laneRows=()=>all(`select l.a,l.run,l.project,j.state from orch_normal_lanes l join jobs j on j.id=l.run`);
   const normalSpec=spec=>!!spec.normalPermissionId;
   const runStops=new Map();
-  // A second DB failure can prevent even the hold from being saved. This is
-  // a display hint only: the persisted sending attempt still owns its lane.
-  const unsavedResponseHolds=new Set();
+  // A lasting DB failure can prevent even the hold from being saved. Explain it
+  // meanwhile and save the same record later: a restart would end other runs too.
+  const unsavedStops=new Map();
+  function retryStop(id,record,step=0){
+    const timer=setTimeout(()=>{
+      if(!unsavedStops.has(id)||c.db.isOpen===false)return;
+      try{record();}catch{retryStop(id,record,step+1);}
+    },[1000,5000,20000][step]??60000);
+    timer.unref();
+  }
   function reviewerAttempt(id,iteration){
     const fields="select a.a,a.state,a.proof from ";
     const join=" s join attempts a on a.a=s.attempt and a.j=s.run and a.p=s.role where s.run=? and s.role='reviewer'";
@@ -1009,9 +1016,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
     }
     if(s.task===oldTask){try{assertOldSpec(s);qualification={file:oldFile,requiredContent:oldMarker,folder:oldFolder,stageAccess:oldAccess,callLimits:oldLimits,scope:'旧テスト・再送不可'};}catch{}}
     let goalProgress,ownerQuestion,displayReason=r.reason;
-    if(r.state==='running'&&!displayReason&&unsavedResponseHolds.has(id)){
-      displayReason='応答受信後に処理が停止しました。保留状態も保存できず、実行枠を保持しています。再送せず、記録の復旧を確認してください。';
-    }
+    if(r.state==='running'&&unsavedStops.has(id))displayReason=[r.reason,unsavedStops.get(id)].filter(Boolean).join(' ');
     if(s.goalMode){
       const plan=JSON.parse(goal?.criteria??'[]');
       let review=JSON.parse(goal?.review??'null');
@@ -2128,8 +2133,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
         prior.push({role:route.role,output:checkResult&&!checkResult.pass?JSON.stringify(preparedReviewer):output});
       }
     }catch(error){
-      if(responseSaveFailure)unsavedResponseHolds.add(id);
-      c.tx(()=>{const current=runRow(id);if(current.state!=='running')return;const revoked=current.approval===null&&current.reason===revokedReason;
+      const recordStop=options=>{c.tx(()=>{const current=runRow(id);if(current.state!=='running')return;const revoked=current.approval===null&&current.reason===revokedReason;
         const diagnostic=activeRoute?.role==='planner'&&activeRoute.connection==='claude'&&spec.normalPermissionId?JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}').claudePlannerDiagnostic:null;
         const message=revoked?revokedReason:error instanceof GoalLoopError&&error.code==='verification-unknown'?error.message:diagnostic?.localOutcome==='timeout'?'Claude計画の実行が時間切れになりました。結果を照合できないため実行枠を保持しています。診断情報を確認してください。':contact?'送信後の結果を確定できません。実行枠を保持しました。':error instanceof WorkspaceStageError?labels[activeRoute.role]+'：'+error.message:spec.goalMode?(error instanceof GoalLoopError||error instanceof NormalReviewError||error instanceof OrchestrationError?error.message:'ゴールの工程を確認できません。操作記録を確認してください。'):spec.folderAccess?'フォルダ操作または次の工程を続けられませんでした。操作記録を確認してください。':'送信前に接続・許可・期限を確認してください。';
         const attemptState=contact?'unknown':(qualified||spec.normalPermissionId)?'rejected':returned?'collected':'rejected';
@@ -2182,8 +2186,19 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
           '承認後に変更された項目：'+spendingStop.changes.join('、')+'。設定を確認してください。 '+message:
           spendingReasons[spendingStop?.code]??message;
         c.u("update jobs set state='held' where id=? and state='running'",id);c.u('update orch_runs set reason=? where id=?',explanation,id);
-      },{patient:true}); // The conflict that caused the stop may still be there.
-      unsavedResponseHolds.delete(id);
+      },options);unsavedStops.delete(id);};
+      try{recordStop({patient:true});} // The conflict that caused the stop may still be there.
+      catch(failure){
+        const known=[GoalLoopError,WorkspaceStageError,NormalReviewError,OrchestrationError].some(type=>error instanceof type);
+        unsavedStops.set(id,'この依頼の処理は停止しています。停止の記録をまだ保存できないため「実行中」と表示されていますが、新しい呼び出しは行いません。'+
+          (responseSaveFailure?'受信した応答も保存できていません。再送しないでください。':contact?'最後に送信した処理の結果は未確認です。再送しないでください。':
+            '停止の原因：'+(readProofFailure?'読了記録を保存できませんでした（'+causeText(readProofFailure.cause)+'）。':
+              known?error.message:stageFailureText({point:stagePoint,cause:failureCause(error)})))+
+          (activeRoute?.role==='worker'?'停止前にファイルを変更した場合は、変更が残っている可能性があります。':'')+
+          '記録の保存は自動でやり直します。数分たっても変わらない場合は、ほかの実行中の依頼が終わってから、管理PCで LORD を再起動してください。');
+        retryStop(id,recordStop);
+        throw failure;
+      }
     }finally{runStops.delete(id);if(spec.normalPermissionId)cleanDisabledWorkspace(spec.projectId);}
   }
   async function approve(id,b){
@@ -2275,7 +2290,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
       c.u("update attempts set state='unknown' where j=? and state='sending'",id);
       c.u("update jobs set state='held' where id=?",id);c.u('update orch_runs set reason=? where id=?',existingReason===revokedReason?revokedReason:sent?'LORDの終了で中断しました。外部結果と実行枠を保守担当者が確認してください。':'次の工程の送信前にLORDが終了しました。',id);
     }});
-    unsavedResponseHolds.clear();
+    unsavedStops.clear();
   }
   return {catalog,refreshModels,listFolders:path=>folders.list(path),cleanupOptions,registerConnection,registerProject,setFolder,setAccessDefaults,setRouting,setModels,setNormalPermission,parallelStatus,setParallelLimit,prepare,list,listPage,view,approve,revoke,restoreFile,recoverInterrupted};
 }
