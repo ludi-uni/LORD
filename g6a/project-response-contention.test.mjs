@@ -112,7 +112,7 @@ test('a reader outlasting both commits leaves the sent attempt recoverable with 
   assert.equal(stopped.spending.unresolved,1);
   assert.equal(stopped.state,'running'); // The second rollback prevented a durable hold.
   assert.equal(stopped.hold,undefined);
-  assert.match(stopped.reason,/保留.*保存.*再送/);
+  assert.match(stopped.reason,/停止しています.*応答も保存できていません。再送しないでください/);
   assert.equal(f.c.q('select state from jobs where id=?',f.id).state,'running');
   await assert.rejects(f.service.approve(f.id,{digest}));
   f.service.recoverInterrupted();

@@ -251,6 +251,63 @@ test('a file held for a moment after the final review reply does not lose the ve
   }finally{fs.openSync=open;syncBuiltinESMExports();}
 });
 
+for(const cause of ['save','read','refused','contact'])test('a stop that cannot be recorded is explained, then saved without a restart, cause='+cause,async t=>{
+  const {prepare,core,service,approve,options,packets,folder,connections}=await comparisonFixture(t,{automatic:true});
+  const id=prepare({reviewBaseline:{...options.reviewBaseline,batchReads:true}}),exec=core.db.exec.bind(core.db),open=fs.openSync,reviewer=connections.get('codex'),invoke=reviewer.invoke;
+  let blocked=false,refused=0;
+  if(cause==='refused'||cause==='contact')reviewer.invoke=async(prompt,context)=>{
+    const reply=await invoke(prompt,context);
+    if(!prompt.includes('LORD_NORMAL_REVIEW='))return reply;
+    blocked=true;
+    if(cause==='contact')throw Error('connection lost');
+    return 'not json';
+  };
+  // Saving the reply itself still works; everything after it is refused.
+  const settling=()=>cause==='refused'&&!!core.q("select a from attempts where j=? and p='reviewer' and json_extract(proof,'$.dispatches[#-1].state')='contact'",id);
+  core.db.exec=sql=>{
+    if(sql==='BEGIN IMMEDIATE'&&(cause==='save'&&awaitingBatch(core,id)||blocked&&!settling())){refused++;throw Object.assign(Error('busy'),{code:'ERR_SQLITE_ERROR',errcode:5});}
+    return exec(sql);
+  };
+  fs.openSync=(file,...rest)=>{
+    if(cause==='read'&&path.resolve(String(file))===path.join(folder,'src','a.txt')&&(blocked||awaitingBatch(core,id))){blocked=true;throw Object.assign(Error('EBUSY '+folder),{code:'EBUSY',syscall:'open'});}
+    return open(file,...rest);
+  };
+  syncBuiltinESMExports();
+  let run;
+  try{
+    await approve(id);
+    for(let i=0;i<400&&!(run=service.view(id)).reason;i++)await new Promise(resolve=>setTimeout(resolve,10));
+  }finally{core.db.exec=exec;fs.openSync=open;syncBuiltinESMExports();}
+  assert.ok(refused>=7,'the longer wait for the stop was used up');
+  assert.equal(run.state,'running');assert.equal(packets.length,1);
+  assert.match(run.reason,/処理は停止しています.*「実行中」と表示されていますが、新しい呼び出しは行いません/);
+  assert.match(run.reason,{save:/停止の原因：読了記録を保存できませんでした（データベースの競合）/,read:/停止の原因：回答を受信しましたが.*EBUSY/,refused:/停止の原因：/,contact:/結果は未確認です。再送しないでください/}[cause]);
+  assert.doesNotMatch(run.reason,/connection lost|lord-goal-run/);
+  assert.match(run.reason,/自動でやり直します.*ほかの実行中の依頼が終わってから/);
+  // The conflict is over. The normal stop record follows by itself.
+  for(let i=0;i<400&&(run=service.view(id)).state==='running';i++)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(run.state,'held');assert.doesNotMatch(run.reason,/「実行中」/);
+  assert.match(run.reason,{save:/段階 begin、データベースの競合/,read:/操作できませんでした：EBUSY/,refused:/./,contact:/結果を確定できません/}[cause]);
+  assert.equal(!!core.q('select a from orch_normal_lanes where run=?',id),cause==='contact','only an unknown result keeps its lane');
+  assert.equal(packets.length,1);
+});
+
+test('stopping a run whose stop was not saved keeps the explanation and ends as revoked',async t=>{
+  const {prepare,core,service,approve,options}=await comparisonFixture(t,{automatic:true});
+  const id=prepare({reviewBaseline:{...options.reviewBaseline,batchReads:true}}),exec=core.db.exec.bind(core.db);
+  let blocked=true;
+  core.db.exec=sql=>{if(blocked&&sql==='BEGIN IMMEDIATE'&&awaitingBatch(core,id))throw Object.assign(Error('busy'),{code:'ERR_SQLITE_ERROR',errcode:5});return exec(sql);};
+  await approve(id);
+  let run;for(let i=0;i<400&&!(run=service.view(id)).reason;i++)await new Promise(resolve=>setTimeout(resolve,10));
+  blocked=false;
+  service.revoke(id,{digest:run.digest});
+  run=service.view(id);
+  assert.equal(run.state,'running');assert.match(run.reason,/取り消し.*処理は停止しています/);
+  for(let i=0;i<400&&(run=service.view(id)).state==='running';i++)await new Promise(resolve=>setTimeout(resolve,10));
+  assert.equal(run.state,'held');assert.equal(run.revoked,true);assert.doesNotMatch(run.reason,/「実行中」/);
+  assert.equal(core.q('select a from orch_normal_lanes where run=?',id),undefined);
+});
+
 for(const moment of ['after a write','before the Devin call'])test('a worker stopped by a file read failure '+moment+' keeps its cause visible',async t=>{
   const {prepare,core,service,approve,options,connections,folder,paths}=await comparisonFixture(t,{automatic:true});
   const id=prepare({reviewBaseline:{...options.reviewBaseline,batchReads:true}}),wrote=moment==='after a write';
