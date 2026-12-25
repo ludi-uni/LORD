@@ -4,7 +4,9 @@ const shownLimit=3,causeLimit=80;
 
 function causeSummary(cause){
   if(typeof cause!=='string')return '';
-  const characters=Array.from(cause.replace(/\s+/g,' ').trim());
+  // A reviewer wrote this. Control and direction characters could disturb the
+  // text around it, and the sentence already ends after the closing bracket.
+  const characters=Array.from(cause.replace(/[\s\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/gu,' ').trim().replace(/[。\s]+$/u,''));
   return characters.length>causeLimit?characters.slice(0,causeLimit).join('')+'…':characters.join('');
 }
 

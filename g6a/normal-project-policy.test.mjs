@@ -829,15 +829,15 @@ test('a failure right after a verdict is recorded on the next stage, not on the 
  const prepare=c.db.prepare.bind(c.db);let failed=0;
  c.db.prepare=sql=>{
    if(!failed&&sql==='select calls from orch_goal_runs where run=?'&&prepare("select 1 from orch_goal_iterations s join attempts a on a.a=s.attempt where s.run=? and s.role='instructor' and a.state='reserved'").get(id)){
-     failed++;throw Object.assign(Error('locked'),{code:'ERR_SQLITE_ERROR',errcode:5});
+     failed++;throw Object.assign(Error('disk'),{code:'ERR_SQLITE_ERROR',errcode:10}); // Not a brief conflict: never retried.
    }
    return prepare(sql);
  };
  await approve(id);const run=await terminal(id);c.db.prepare=prepare;
  assert.equal(failed,1);assert.equal(reviews,1);assert.equal(run.state,'held');
  const rows=c.db.prepare("select p,json_extract(proof,'$.stageFailure') failure from attempts where j=? and json_type(proof,'$.stageFailure') is not null").all(id);
- assert.deepEqual(rows.map(row=>[row.p,JSON.parse(row.failure)]),[['instructor',{point:'prepare',role:'instructor',cause:{kind:'database',code:'busy',errcode:5}}]]);
- assert.match(run.reason,/準備中に停止しました（データベースの競合）。$/);
+ assert.deepEqual(rows.map(row=>[row.p,JSON.parse(row.failure)]),[['instructor',{point:'prepare',role:'instructor',cause:{kind:'database',code:'failed',errcode:10}}]]);
+ assert.match(run.reason,/準備中に停止しました（データベースの処理の失敗）。$/);
 });
 
 test('only the reviewer obtains a missing file observation in one correction phase',async t=>{

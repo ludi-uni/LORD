@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {syncBuiltinESMExports} from 'node:module';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -69,4 +70,24 @@ test('a read-only file is refused with its real reason',{skip:process.platform!=
   const {project,files}=fixture(t),api=files(),file=path.join(project,'a.txt');fs.writeFileSync(file,'old');fs.chmodSync(file,0o444);
   const result=denied(()=>api.applyChange({path:'a.txt',before:api.read('a.txt').digest,content:'new'}));
   assert.match(result.message,/読み取り専用/);assert.equal(fs.readFileSync(file,'utf8'),'old');fs.chmodSync(file,0o666);
+});
+
+test('a read waits briefly for a held file, but a scan over many held files does not add up',t=>{
+  const root=fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'lord-held-file-')));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  fs.mkdirSync(path.join(root,'case'));
+  for(let i=0;i<12;i++)fs.writeFileSync(path.join(root,'case','f'+i+'.txt'),'x');
+  const files=trustedProjectFiles(root,'case'),open=fs.openSync;
+  let opens=0,refuse=()=>false,code='EBUSY';
+  fs.openSync=(...args)=>{opens++;if(refuse())throw Object.assign(Error(code),{code,syscall:'open'});return open(...args);};
+  syncBuiltinESMExports();
+  try{
+    refuse=()=>opens<4;
+    assert.equal(files.read('f0.txt').content,'x');assert.equal(opens,4);
+    opens=0;refuse=()=>true;code='EPERM';
+    assert.throws(()=>files.read('f0.txt'),{code});assert.equal(opens,1,'a refusal is not a short conflict');
+    opens=0;code='EBUSY';
+    for(let i=0;i<12;i++)assert.throws(()=>files.read('f'+i+'.txt'),{code});
+    assert.equal(opens,4+11,'only the first held file is waited for');
+  }finally{fs.openSync=open;syncBuiltinESMExports();}
 });

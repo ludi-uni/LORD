@@ -127,7 +127,7 @@ test('a reader outlasting both commits leaves the sent attempt recoverable with 
   assert.equal(f.c.q('select count(*) n from inbox').n,0);
 });
 
-for(const phase of ['begin','write'])test('a '+phase+' failure records its phase without retrying or leaking details',async t=>{
+for(const phase of ['begin','write'])test('a '+phase+' failure records its phase without repeating work or leaking details',async t=>{
   const f=fixture(t);
   const exec=f.c.db.exec.bind(f.c.db),update=f.c.u.bind(f.c);
   let failures=0;
@@ -136,7 +136,8 @@ for(const phase of ['begin','write'])test('a '+phase+' failure records its phase
     throw Object.assign(new Error('private-fixture-detail'),{code:'ERR_SQLITE_ERROR',errcode:5});
   }
   f.c.db.exec=sql=>{
-    if(phase==='begin'&&f.calls.length===1&&!failures&&sql==='BEGIN IMMEDIATE')failOnce();
+    // Four tries for the reply, and the conflict outlasts four more for the stop.
+    if(phase==='begin'&&f.calls.length===1&&failures<8&&sql==='BEGIN IMMEDIATE')failOnce();
     return exec(sql);
   };
   f.c.u=(sql,...args)=>{
@@ -148,9 +149,65 @@ for(const phase of ['begin','write'])test('a '+phase+' failure records its phase
   const {proof}=f.c.q("select proof from attempts where j=? and p='planner'",f.id);
   assert.deepEqual(JSON.parse(proof).responseSaveFailure,{phase,code:'busy'});
   assert.doesNotMatch(proof+JSON.stringify(run),/private-fixture-detail/);
-  assert.equal(failures,1);
+  assert.equal(failures,phase==='begin'?8:1);
   assert.equal(run.state,'held');
   assert.equal(run.spending.unresolved,1);
   assert.equal(f.service.parallelStatus().held,1);
   assert.equal(f.calls.length,1);
+});
+
+test('a received reply survives a writer that is gone within the waits',async t=>{
+  const f=fixture(t),exec=f.c.db.exec.bind(f.c.db);
+  let failures=0;
+  f.c.db.exec=sql=>{
+    if(f.calls.length===1&&failures<3&&sql==='BEGIN IMMEDIATE'){failures++;throw Object.assign(new Error('busy'),{code:'ERR_SQLITE_ERROR',errcode:5});}
+    return exec(sql);
+  };
+  await f.service.approve(f.id,{digest:f.service.view(f.id).digest});
+  const run=await f.terminal();
+  assert.equal(failures,3);
+  assert.equal(run.spending.unresolved,0);
+  assert.equal(run.stages[0].state,'verified');
+  const {proof}=f.c.q("select proof from attempts where j=? and p='planner'",f.id);
+  assert.deepEqual(JSON.parse(proof).dispatches.map(item=>item.state),['returned']);
+});
+
+test('a brief conflict at any later BEGIN or read costs neither a reply nor a call',async t=>{
+  // Refuse each one in turn, three times, over the same run.
+  const once=async(kind,at)=>{
+    const f=fixture(t),exec=f.c.db.exec.bind(f.c.db),prepare=f.c.db.prepare.bind(f.c.db);
+    let seen=0,refused=0,on=false;
+    const refuse=()=>{
+      if(!on||f.c.db.isTransaction||refused>=3||(refused===0&&++seen!==at))return;
+      refused++;throw Object.assign(new Error('busy'),{code:'ERR_SQLITE_ERROR',errcode:5});
+    };
+    f.c.db.exec=sql=>{if(kind==='begin'&&sql==='BEGIN IMMEDIATE')refuse();return exec(sql);};
+    f.c.db.prepare=sql=>{const statement=prepare(sql);if(kind!=='read'||!/^\s*select/i.test(sql))return statement;
+      return new Proxy(statement,{get:(target,key)=>['get','all'].includes(key)?(...args)=>{refuse();return target[key](...args);}:target[key]});};
+    const digest=f.service.view(f.id).digest;on=true;
+    await f.service.approve(f.id,{digest});
+    const run=await f.terminal();on=false;
+    assert.equal(run.state,'completed',kind+' '+at+': '+run.reason);
+    assert.equal(f.calls.length,3);assert.equal(run.spending.unresolved,0);
+    return refused;
+  };
+  for(const kind of ['begin','read']){
+    let at=1,hit=0;
+    for(;at<200;at+=kind==='begin'?1:7){if(!await once(kind,at))break;hit++;}
+    assert.ok(hit>=(kind==='begin'?8:5),kind+' '+hit);
+  }
+});
+
+test('a reply is kept when another connection briefly locks the whole database',async t=>{
+  const f=fixture(t),file=f.c.db.prepare('PRAGMA database_list').get().file,prepare=f.c.db.prepare.bind(f.c.db);
+  const other=new DatabaseSync(file);
+  let refused=0;
+  f.c.db.prepare=sql=>{const statement=prepare(sql);return new Proxy(statement,{get:(target,key)=>key!=='get'?typeof target[key]==='function'?target[key].bind(target):target[key]:(...args)=>{
+    const lock=f.calls.length===1&&!refused&&!f.c.db.isTransaction;
+    if(lock)other.exec('BEGIN EXCLUSIVE');
+    try{return target.get(...args);}catch(error){refused++;assert.equal(error.errcode,5);throw error;}finally{if(lock)other.exec('ROLLBACK');}
+  }});};
+  await f.service.approve(f.id,{digest:f.service.view(f.id).digest});
+  const run=await f.terminal();other.close();
+  assert.equal(refused,1);assert.equal(run.state,'completed',run.reason);assert.equal(f.calls.length,3);
 });

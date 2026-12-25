@@ -152,14 +152,14 @@ function lostEvidence(core,run,id){
   return proof;
 }
 
-test('review evidence cannot begin its save while another connection is writing',async t=>{
+for(const lasting of [false,true])test('review evidence waits briefly for another writer before its save, lasting='+lasting,async t=>{
   const {prepare,core,service,approve,options,packets}=await comparisonFixture(t,{automatic:true});
   const id=prepare({reviewBaseline:{...options.reviewBaseline,batchReads:true}});
   const writer=new DatabaseSync(path.join(core.root,'state.sqlite'));
   const exec=core.db.exec.bind(core.db);
   let busy=0;
   core.db.exec=sql=>{
-    const target=sql==='BEGIN IMMEDIATE'&&!busy&&awaitingBatch(core,id);
+    const target=sql==='BEGIN IMMEDIATE'&&busy<(lasting?4:3)&&awaitingBatch(core,id);
     if(target)writer.exec('BEGIN IMMEDIATE');
     try{return exec(sql);}
     catch(error){if(target&&error.errcode===5)busy++;throw error;}
@@ -167,11 +167,17 @@ test('review evidence cannot begin its save while another connection is writing'
   };
   try{
     await approve(id);
-    const run=await terminal(service,id),proof=lostEvidence(core,run,id);
-    assert.equal(busy,1);
-    assert.equal(packets.length,1);
-    // BEGIN is not retried: only COMMIT has the bounded retry.
-    assert.deepEqual([proof.readProofFailure.phase,proof.readProofFailure.code,proof.readProofFailure.retries],['begin','busy',0]);
+    const run=await terminal(service,id);
+    assert.equal(busy,lasting?4:3);
+    assert.equal(packets.length,1,'the reviewer is not asked again');
+    if(!lasting){
+      const saved=JSON.parse(core.q("select proof from attempts where j=? and p='reviewer'",id).proof);
+      assert.equal(run.state,'completed',run.reason);
+      assert.equal(saved.workspaceBatches.length,1);assert.equal(saved.readProofFailure,undefined);
+      return;
+    }
+    const proof=lostEvidence(core,run,id);
+    assert.deepEqual([proof.readProofFailure.phase,proof.readProofFailure.code,proof.readProofFailure.retries],['begin','busy',3]);
     assert.match(run.reason,/段階 begin、データベースの競合/);
   }finally{core.db.exec=exec;writer.close();}
 });
@@ -194,7 +200,7 @@ for(const inside of [false,true])test('a file read failure after the final revie
   const open=fs.openSync,remove=fs.rmSync,target=path.join(folder,'src','a.txt');
   let failed=0,leftover;
   fs.openSync=(file,...rest)=>{
-    if(!failed&&path.resolve(String(file))===target&&core.db.isTransaction===inside&&awaitingBatch(core,id)){
+    if(failed<4&&path.resolve(String(file))===target&&(failed||core.db.isTransaction===inside&&awaitingBatch(core,id))){
       failed++;
       throw Object.assign(Error('EBUSY: resource busy or locked, open '+target),{code:'EBUSY',syscall:'open',path:target});
     }
@@ -209,7 +215,7 @@ for(const inside of [false,true])test('a file read failure after the final revie
   try{
     await approve(id);
     const run=await terminal(service,id),proof=lostEvidence(core,run,id);
-    assert.equal(failed,1);
+    assert.equal(failed,4,'one open and three short waits');
     assert.equal(packets.length,1);
     if(inside){
       assert.deepEqual([proof.readProofFailure.phase,proof.readProofFailure.code],['check','failed']);
@@ -226,6 +232,25 @@ for(const inside of [false,true])test('a file read failure after the final revie
   }finally{fs.openSync=open;fs.rmSync=remove;syncBuiltinESMExports();if(leftover)fs.rmSync(leftover,{recursive:true,force:true});}
 });
 
+test('a file held for a moment after the final review reply does not lose the verdict',async t=>{
+  const {prepare,core,service,approve,options,packets,folder}=await comparisonFixture(t,{automatic:true});
+  const id=prepare({reviewBaseline:{...options.reviewBaseline,batchReads:true}}),open=fs.openSync;
+  let failed=0;
+  fs.openSync=(file,...rest)=>{
+    if(failed<3&&path.resolve(String(file))===path.join(folder,'src','a.txt')&&(failed||awaitingBatch(core,id))){
+      failed++;throw Object.assign(Error('EBUSY'),{code:'EBUSY',syscall:'open'});
+    }
+    return open(file,...rest);
+  };
+  syncBuiltinESMExports();
+  try{
+    await approve(id);
+    const run=await terminal(service,id);
+    assert.equal(failed,3);assert.equal(packets.length,1);
+    assert.equal(run.state,'completed',run.reason);
+  }finally{fs.openSync=open;syncBuiltinESMExports();}
+});
+
 for(const moment of ['after a write','before the Devin call'])test('a worker stopped by a file read failure '+moment+' keeps its cause visible',async t=>{
   const {prepare,core,service,approve,options,connections,folder,paths}=await comparisonFixture(t,{automatic:true});
   const id=prepare({reviewBaseline:{...options.reviewBaseline,batchReads:true}}),wrote=moment==='after a write';
@@ -237,7 +262,7 @@ for(const moment of ['after a write','before the Devin call'])test('a worker sto
   }
   const due=()=>wrote?core.q("select a from attempts where j=? and p='worker' and state='sending' and proof like '%\"updated\"%'",id):entering;
   fs.openSync=(file,...rest)=>{
-    if(!failed&&path.resolve(String(file))===path.join(folder,'src','a.txt')&&due()){
+    if(failed<4&&path.resolve(String(file))===path.join(folder,'src','a.txt')&&(failed||due())){
       failed++;throw Object.assign(Error('EBUSY'),{code:'EBUSY',syscall:'open'});
     }
     return open(file,...rest);
@@ -246,7 +271,7 @@ for(const moment of ['after a write','before the Devin call'])test('a worker sto
   try{
     await approve(id);
     const run=await terminal(service,id),row=core.q("select state,proof from attempts where j=? and p='worker'",id),proof=JSON.parse(row.proof);
-    assert.equal(failed,1);assert.equal(run.state,'held');assert.equal(row.state,'rejected');
+    assert.equal(failed,4);assert.equal(run.state,'held');assert.equal(row.state,'rejected');
     assert.deepEqual(proof.stageFailure,{point:wrote?'after-reply':'before-send',role:'worker',cause:{kind:'file-system',code:'EBUSY'}});
     assert.match(run.reason,/操作できませんでした：EBUSY/);
     // The write itself stays on disk, so the stop must not read as "nothing changed".

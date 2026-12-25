@@ -50,6 +50,11 @@ for(const [name,cause,expected] of [
   ['shortens 81 characters','あ'.repeat(81),'C1（'+'あ'.repeat(80)+'…）'],
   ['shortens 81 characters without splitting an emoji','あ'.repeat(79)+'😀い','C1（'+'あ'.repeat(79)+'😀…）'],
   ['shows only the ID for a blank cause',' \n ','C1'],
+  ['drops the full stop before the closing bracket','証拠がない。 ','C1（証拠がない）'],
+  ['keeps a full stop inside the cause','一つ目。二つ目。','C1（一つ目。二つ目）'],
+  ['does not count the dropped full stop','あ'.repeat(80)+'。','C1（'+'あ'.repeat(80)+'）'],
+  ['removes control and direction characters','a\u202eb\u2066c\u200fd\u0007e','C1（a b c d e）'],
+  ['shows only the ID for a full stop alone','。','C1'],
   ['shows only the ID for an empty cause','','C1'],
   ['shows only the ID for a non-string cause',123,'C1']
 ])test('cause: '+name,()=>{

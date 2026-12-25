@@ -36,6 +36,21 @@ test('only the pending COMMIT is repeated and the original transaction result su
   assert.equal(c.db.isTransaction,false);
 });
 
+test('a refused BEGIN waits a bounded time and runs the body once',t=>{
+  for(const [fails,error,options,begins] of [[2,busy(),{retryBusyBegin:true},3],[99,busy(),{retryBusyBegin:true},4],[99,busy(),retry,1],
+    [99,busy(),undefined,1],[99,busy(6),{retryBusyBegin:true},1],[99,new Error('database is locked'),{retryBusyBegin:true},1]]){
+    const {c,trace,write}=fixture(t,()=>{}),exec=c.db.exec,commitStats={};
+    let count=0;
+    c.db.exec=sql=>{if(sql==='BEGIN IMMEDIATE'&&++count<=fails)throw error;return exec(sql);};
+    const run=()=>write(options&&{...options,commitStats});
+    if(fails<begins)assert.equal(run(),'original result');else assert.throws(run,e=>e===error);
+    assert.equal(count,begins);
+    assert.equal(commitStats.beginRetries,begins>1?begins-1:undefined);
+    assert.equal(trace.bodies,fails<begins?1:0);assert.equal(trace.rollbacks,0);
+    assert.equal(c.db.isTransaction,false);
+  }
+});
+
 test('permanent contention is bounded and leaves a clean connection',t=>{
   const {c,trace,write}=fixture(t,n=>{assert.ok(n<10);throw busy()});
   assert.throws(()=>write(retry),{errcode:5});

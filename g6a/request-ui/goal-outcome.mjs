@@ -97,7 +97,7 @@ export function goalOutcome(run){
     else if(inspectionIssue==='acceptance-plan')next='自動修正を停止しました。検査器の版と登録条件を確認してください。';
     else if(inspectionIssue==='environment')next='検査環境と実行に必要なファイルを確認してください。';
     else if(!next&&guidance)next=guidance.next;
-    else if(!next)next=run.ownerQuestion?'下の確認事項に回答し、依頼の範囲を見直してください。':
+    else if(!next)next=run.ownerQuestion?'「決めてほしいこと」を確認し、依頼に方針を書き足してください。':
       '未達・確認不能の条件と最後の操作記録を確認し、必要な修正を判断してください。';
   }
   return {status,next,target,delivery,delivered:delivery?.state==='delivered',...checkResults(acceptance)};
