@@ -13,6 +13,7 @@ function category(row){
   if(funding.has(row.stop))return 'funding';
   if(row.workspace==='context-limit')return 'context-limit';
   if(row.workspace==='turn-budget-exhausted')return 'turn-limit';
+  if(row.workspace==='repeated-request'||row.workspace==='no-progress')return 'no-progress';
   if(row.workspace==='final-read-incomplete')return 'final-read-incomplete';
   if(row.workspace==='change-report-mismatch')return 'change-report-mismatch';
   if(row.workspace==='format-limit'||row.replyError)return 'reply-rejected';

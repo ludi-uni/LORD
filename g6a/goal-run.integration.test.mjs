@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import {syncBuiltinESMExports} from 'node:module';
 import {Core} from '../g2/core.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {migrateOrchestration,projectOrchestration} from './project-orchestration.mjs';
@@ -41,7 +42,7 @@ async function fixture(t,handler,devinOnly=false){
   installNormalProjectPolicy(core);
   service.setNormalPermission(project.id,{enabled:true,previous:null});
   const draft=()=>service.prepare(project.id,{task:'完成条件を満たすまで進める',goalMode:true}).id;
-  return {core,service,project,calls,draft,approve:id=>service.approve(id,{digest:service.view(id).digest})};
+  return {core,service,project,calls,connections,draft,approve:id=>service.approve(id,{digest:service.view(id).digest})};
 }
 
 const comparisonCriteria=[
@@ -134,6 +135,124 @@ for(const persistent of [false,true])test('review evidence commit contention aft
       assert.equal(proof.reviewEvidence.savePhase,'verified');
     }
   }finally{core.db.exec=exec;reader.close();}
+});
+
+// The reply is settled, but its read record is not. These are the states between
+// the last reviewer reply and the saved batch, where a run can lose its evidence.
+const awaitingBatch=(core,id)=>!!core.q("select a from attempts where j=? and p='reviewer' and state='sending' and json_extract(proof,'$.dispatches[#-1].state')='returned' and json_type(proof,'$.workspaceBatches') is null",id);
+function lostEvidence(core,run,id){
+  const row=core.q("select state,proof from attempts where j=? and p='reviewer'",id),proof=JSON.parse(row.proof);
+  assert.equal(run.state,'held');
+  assert.equal(row.state,'rejected');
+  assert.deepEqual(proof.dispatches.map(item=>item.state),['returned']);
+  assert.equal(proof.reviewEvidence.savePhase,'delivery');
+  assert.equal(proof.workspaceBatches,undefined);
+  assert.equal(proof.fileOperations,undefined);
+  assert.equal(core.q('select a from orch_normal_lanes where run=?',id),undefined);
+  return proof;
+}
+
+test('review evidence cannot begin its save while another connection is writing',async t=>{
+  const {prepare,core,service,approve,options,packets}=await comparisonFixture(t,{automatic:true});
+  const id=prepare({reviewBaseline:{...options.reviewBaseline,batchReads:true}});
+  const writer=new DatabaseSync(path.join(core.root,'state.sqlite'));
+  const exec=core.db.exec.bind(core.db);
+  let busy=0;
+  core.db.exec=sql=>{
+    const target=sql==='BEGIN IMMEDIATE'&&!busy&&awaitingBatch(core,id);
+    if(target)writer.exec('BEGIN IMMEDIATE');
+    try{return exec(sql);}
+    catch(error){if(target&&error.errcode===5)busy++;throw error;}
+    finally{if(target)writer.exec('ROLLBACK');}
+  };
+  try{
+    await approve(id);
+    const run=await terminal(service,id),proof=lostEvidence(core,run,id);
+    assert.equal(busy,1);
+    assert.equal(packets.length,1);
+    // BEGIN is not retried: only COMMIT has the bounded retry.
+    assert.deepEqual([proof.readProofFailure.phase,proof.readProofFailure.code,proof.readProofFailure.retries],['begin','busy',0]);
+    assert.match(run.reason,/段階 begin、データベースの競合/);
+  }finally{core.db.exec=exec;writer.close();}
+});
+
+test('review evidence reports a refused write as a save failure, not contention',async t=>{
+  const {prepare,core,service,approve,options,packets}=await comparisonFixture(t,{automatic:true});
+  const id=prepare({reviewBaseline:{...options.reviewBaseline,batchReads:true}});
+  core.db.exec("create trigger refuse_review_batch before update of proof on attempts when old.p='reviewer' and json_type(new.proof,'$.workspaceBatches') is not null begin select raise(abort,'refused'); end;");
+  await approve(id);
+  const run=await terminal(service,id),proof=lostEvidence(core,run,id);
+  assert.equal(packets.length,1);
+  assert.deepEqual([proof.readProofFailure.phase,proof.readProofFailure.code,proof.readProofFailure.retries],['write','failed',0]);
+  assert.match(run.reason,/段階 write、データベースの処理の失敗/);
+});
+
+// Such a run used to stop before the save with a generic message and no cause.
+for(const inside of [false,true])test('a file read failure after the final review reply, inside the save='+inside,async t=>{
+  const {prepare,core,service,approve,options,packets,folder}=await comparisonFixture(t,{automatic:true});
+  const id=prepare({reviewBaseline:{...options.reviewBaseline,batchReads:true}});
+  const open=fs.openSync,remove=fs.rmSync,target=path.join(folder,'src','a.txt');
+  let failed=0,leftover;
+  fs.openSync=(file,...rest)=>{
+    if(!failed&&path.resolve(String(file))===target&&core.db.isTransaction===inside&&awaitingBatch(core,id)){
+      failed++;
+      throw Object.assign(Error('EBUSY: resource busy or locked, open '+target),{code:'EBUSY',syscall:'open',path:target});
+    }
+    return open(file,...rest);
+  };
+  // The stage's own folder cannot be removed either; that must not hide the cause.
+  fs.rmSync=(file,...rest)=>{
+    if(failed&&!leftover){leftover=file;throw Object.assign(Error('EPERM'),{code:'EPERM',syscall:'rm'});}
+    return remove(file,...rest);
+  };
+  syncBuiltinESMExports();
+  try{
+    await approve(id);
+    const run=await terminal(service,id),proof=lostEvidence(core,run,id);
+    assert.equal(failed,1);
+    assert.equal(packets.length,1);
+    if(inside){
+      assert.deepEqual([proof.readProofFailure.phase,proof.readProofFailure.code],['check','failed']);
+      assert.deepEqual(proof.readProofFailure.cause,{kind:'file-system',code:'EBUSY'});
+      assert.match(run.reason,/段階 check、ファイルやフォルダを操作できませんでした：EBUSY/);
+      assert.equal(proof.stageFailure,undefined);
+    }else{
+      assert.equal(proof.readProofFailure,undefined);
+      assert.deepEqual(proof.stageFailure,{point:'after-reply',role:'reviewer',cause:{kind:'file-system',code:'EBUSY'}});
+      assert.match(run.reason,/^回答を受信しましたが、その後の確認で停止しました（ファイルやフォルダを操作できませんでした：EBUSY）。この担当の報告は採用していません。$/);
+    }
+    assert.ok(leftover);
+    assert.doesNotMatch(run.reason+JSON.stringify(proof),/resource busy|lord-goal-run/,'exception text and local paths stay out');
+  }finally{fs.openSync=open;fs.rmSync=remove;syncBuiltinESMExports();if(leftover)fs.rmSync(leftover,{recursive:true,force:true});}
+});
+
+for(const moment of ['after a write','before the Devin call'])test('a worker stopped by a file read failure '+moment+' keeps its cause visible',async t=>{
+  const {prepare,core,service,approve,options,connections,folder,paths}=await comparisonFixture(t,{automatic:true});
+  const id=prepare({reviewBaseline:{...options.reviewBaseline,batchReads:true}}),wrote=moment==='after a write';
+  const open=fs.openSync,devin=connections.get('devin'),invoke=devin.invoke;
+  let failed=0,entering=false;
+  if(!wrote){
+    devin.runtimeSerialized=true;
+    devin.invoke=async(...args)=>{entering=true;try{return await invoke(...args);}finally{entering=false;}};
+  }
+  const due=()=>wrote?core.q("select a from attempts where j=? and p='worker' and state='sending' and proof like '%\"updated\"%'",id):entering;
+  fs.openSync=(file,...rest)=>{
+    if(!failed&&path.resolve(String(file))===path.join(folder,'src','a.txt')&&due()){
+      failed++;throw Object.assign(Error('EBUSY'),{code:'EBUSY',syscall:'open'});
+    }
+    return open(file,...rest);
+  };
+  syncBuiltinESMExports();
+  try{
+    await approve(id);
+    const run=await terminal(service,id),row=core.q("select state,proof from attempts where j=? and p='worker'",id),proof=JSON.parse(row.proof);
+    assert.equal(failed,1);assert.equal(run.state,'held');assert.equal(row.state,'rejected');
+    assert.deepEqual(proof.stageFailure,{point:wrote?'after-reply':'before-send',role:'worker',cause:{kind:'file-system',code:'EBUSY'}});
+    assert.match(run.reason,/操作できませんでした：EBUSY/);
+    // The write itself stays on disk, so the stop must not read as "nothing changed".
+    assert.equal(/ファイル変更は残っている可能性があります/.test(run.reason),wrote);
+    assert.equal(fs.readFileSync(path.join(folder,paths[0]),'utf8'),wrote?'new-A':'original-A');
+  }finally{fs.openSync=open;syncBuiltinESMExports();}
 });
 
 test('normal GOAL batches remain bound to the receiving role, version and repair round',async t=>{
@@ -531,19 +650,20 @@ test('a 64-call goal can use more than 32 calls before its independent review',a
     if(prompt.startsWith('担当: 実装指示'))return 'collect inventory';
     if(prompt.startsWith('担当: 実装案・成果物の作成')){
       workerCalls++;
-      return workerCalls<42?JSON.stringify({action:'list',path:'',cursor:0,limit:100}):JSON.stringify({action:'done',output:'inventory completed'});
+      return workerCalls<31?JSON.stringify({action:'list',path:'area-'+workerCalls,cursor:0,limit:100}):JSON.stringify({action:'done',output:'inventory completed'});
     }
     return JSON.stringify({action:'goal-review',criteria:[{id:'report',status:'verified',evidence:[{kind:'worker-output',role:'worker',digest:hash('inventory completed')}]}]});
   });
   fs.mkdirSync(path.join(core.root,'projects'));
   const configured=service.setFolder(project.id,{folder:{mode:'new',path:'inventory',trusted:true},previous:null});
+  for(let i=1;i<31;i++)fs.mkdirSync(path.join(core.root,'projects','inventory','area-'+i));
   const id=service.prepare(project.id,{task:'大きな一覧を確認',goalMode:true,goalMaxCalls:64,folderAccess:'edit',stageAccess:{planner:'none',instructor:'none',worker:'edit',reviewer:'read'},expectedFolderBinding:configured.folder.bindingId}).id;
   await approve(id);
   const run=await terminal(service,id);
   assert.equal(run.state,'completed',run.reason);
   assert.equal(run.goalProgress.calls,calls.length);
   assert.ok(calls.length>32);
-  assert.equal(workerCalls,42);
+  assert.equal(workerCalls,31);
 });
 
 test('goal mode repeats after an unmet review, completes with worker evidence, and leases 24 hours only after approval',async t=>{

@@ -5,7 +5,10 @@ import {assessWorkerReadback} from './worker-readback.mjs';
 import {goalInstructionPrompt,goalStagePrompt,repairReviewPrompts} from './goal-stage-prompt.mjs';
 import {requireRepairEvidence} from './goal-repair-review.mjs';
 import {canonicalDigest} from './runner-profile.mjs';
-import {applyPlanPolicy,acceptedReportsNotice,beforePlanGuard,holdEarlyChanges,rememberReports,withPlanProblems,enforcePrerequisites,formalCriteriaContract,formalProgress,mutationGuard,protectedPathMentions} from './goal-plan-policy.mjs';
+import {applyPlanPolicy,acceptedReportsNotice,beforePlanGuard,blockedCriteria,holdEarlyChanges,planAdjustedNotice,rememberReports,withPlanProblems,enforcePrerequisites,formalCriteriaContract,formalProgress,mutationGuard,protectedPathMentions} from './goal-plan-policy.mjs';
+import {explorationLimit,priorReadsNotice,roundCallLimit,workerCallsNotice} from './goal-progress.mjs';
+import {causeText,failureCause,stageFailureText} from './stage-failure.mjs';
+import {unverifiableStopText} from './unverifiable-stop.mjs';
 import {codexObservation} from './codex-failure.mjs';
 import {beginDispatch,fundingStatus,spendingReasons,providerUsage,routeDrift,spendingView} from './project-spending.mjs';
 import {isNormalPreset,normalProjectPolicyReady} from './normal-project-policy.mjs';
@@ -1030,11 +1033,16 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
         const verdict=verdicts.get(row.id);
         return {id:row.id,description:row.description,...(verdict?{status:verdict.status,evidence:verdict.evidence,...(verdict.cause?{cause:verdict.cause}:{})}:{})};
       });
-      if(!s.cleanupSelection&&r.state==='held'&&r.reason==='owner-decision-needed'&&criteria.some(x=>x.status==='unverifiable')&&criteria.some(x=>x.status==='unmet')){
-        displayReason='確認できない条件があるため、この依頼は停止しました。新しいゴール依頼で「整理状況・Git状態を確認」を選ぶと、検証できる未達項目から続けられます。';
+      if(!s.cleanupSelection&&r.state==='held'&&r.reason==='owner-decision-needed'){
+        // The word alone also appears in ordinary requests. Suggest the cleanup
+        // form only when this one was allowed to move or remove files as well.
+        const cleanupRequested=/整理|片付け|片づけ|掃除|クリーンアップ|cleanup/i.test(s.task)&&
+          ['planner','worker'].some(role=>s.stageFileActions?.[role]?.length>0);
+        displayReason=unverifiableStopText(criteria,{cleanupRequested})??displayReason;
       }
+      const planAdjusted=s.formalCriteria?JSON.parse(c.q("select a.proof from orch_stages s join attempts a on a.a=s.attempt where s.run=? and s.role='planner'",id)?.proof??'{}').planAdjusted:undefined;
       goalProgress={criteria,iteration:goal?.iteration??0,calls:goal?.calls??0,stalled:goal?.stalled??0,state:goal?.state??'planning',
-        ...(s.formalCriteria?{formal:formalProgress(s.formalCriteria,plan,review)}:{})};
+        ...(s.formalCriteria?{formal:formalProgress(s.formalCriteria,plan,review)}:{}),...(planAdjusted?{planAdjusted}:{})};
     }
     if(s.goalMode&&r.state==='held'){
       const planner=saved.find(row=>row.role==='planner'&&row.iteration===0);
@@ -1186,8 +1194,9 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
       :'所有者の判断を待っています。\n';
     const capabilities='\n## 計画で使う操作\n\n'+(goalPlan.capabilities.join(', ')||'なし')+'\n';
     const owner=goalPlan.ownerDecision.needed?'\n## 所有者の判断\n\n'+goalPlan.ownerDecision.reason+'\n':'';
+    const adjusted=goalPlan.adjusted?'\n## 採用しなかった項目\n\n正式な条件に対応しない条件: '+(goalPlan.adjusted.omitted.map(row=>row.id+'　'+row.description).join('、')||'なし')+'\n独自の前提を外した条件: '+(goalPlan.adjusted.ignoredOrder.join('、')||'なし')+'\n':'';
     const notes=goalPlan.notes?'\n## 計画担当の補足\n\n'+goalPlan.notes+'\n':'';
-    return heading+task+'## 完了条件\n\n'+criteria+capabilities+owner+notes;
+    return heading+task+'## 完了条件\n\n'+criteria+capabilities+owner+adjusted+notes;
   }
   function hasFolder(files,record,check,parent,child){
     let cursor=0;
@@ -1219,9 +1228,10 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
     const stop=spec.executionLeaseMs?new AbortController():null;
     if(stop)runStops.set(id,stop);
     let receivedGoalReply=null,preflightIssue=null,spendingStop=null,responseSaveFailure=null;
-    let recordCodexFailure,devinFailure,planCorrection,originalRequirements,readProofFailure;
+    let recordCodexFailure,devinFailure,planCorrection,originalRequirements,readProofFailure,stagePoint='prepare',stageError=null;
+    const retriedGates=new Set();
     let acceptedPlan,latestReview;
-    const acceptedReports=new Map();
+    const acceptedReports=new Map(),stageLedgers=[],roundEnds=new Map();
     // Registered and owner-fixed plans already have their own closed contract.
     const planPolicy=spec.goalMode&&!spec.acceptance&&!spec.reviewBaseline?
       {formal:spec.formalCriteria,restricted:protectedPathMentions(spec.task),limits:spec.goalLimits}:undefined;
@@ -1241,8 +1251,12 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
       if(checking)registeredAcceptance(spec,project(spec.projectId));
       for(let queueIndex=0;queueIndex<queue.length;queueIndex++){
         const {route,index,iteration}=queue[queueIndex];
+        if(planPolicy&&!roundEnds.has(iteration)){
+          const used=c.q('select calls from orch_goal_runs where run=?',id)?.calls??0;
+          roundEnds.set(iteration,used+roundCallLimit({remaining:spec.goalLimits.maxCalls-used,roundsLeft:spec.goalLimits.maxRounds-iteration}));
+        }
         activeRoute=route;receivedGoalReply=null;
-        contact=false;returned=false;
+        contact=false;returned=false;stagePoint='prepare';stageError=null;
         const adapter=validateRoute(project(spec.projectId),route,spec);
         requireValue(await available(adapter),'接続先を利用できません。');
         const scoped=spec.acceptance?.promptStyle==='scoped-v1';
@@ -1287,6 +1301,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
           prompt+='\n毎回、最終回答欄に操作JSONを1個だけ出力してください。内部の検討だけでは操作は届きません。必要な更新と再読・一覧確認がすべて済んだら、追加の操作をせず直ちにdoneを返し、outputには変更点と未確認事項を簡潔に記載してください。未完了なら次の必要な操作を返してください。';
         }
         const guardMutation=!planPolicy?null:route.role==='planner'?(spec.formalCriteria?beforePlanGuard:null):acceptedPlan?mutationGuard(acceptedPlan.criteria,latestReview):null;
+        if(route.role!=='planner'&&acceptedPlan?.adjusted)prompt+='\n'+planAdjustedNotice(acceptedPlan);
         if(guardMutation?.notice)prompt+='\n'+(route.role==='reviewer'?guardMutation.reviewNotice:guardMutation.notice);
         if(planPolicy&&route.role==='reviewer'&&acceptedReports.size)prompt+='\n'+acceptedReportsNotice(acceptedReports);
         if(!instructionOnly&&originalRequirements?.length&&(route.role==='instructor'||route.role==='worker')){
@@ -1369,7 +1384,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
           },{retryBusyCommit:true,commitStats});}
           catch(error){
             readProofFailure={phase,role:route.role,turn:receipt.turn,inputDigest:receipt.inputDigest,
-              code:error?.code==='ERR_SQLITE_ERROR'&&error.errcode===5?'busy':'failed',retries:commitStats.busyRetries??0};
+              code:error?.code==='ERR_SQLITE_ERROR'&&error.errcode===5?'busy':'failed',retries:commitStats.busyRetries??0,cause:failureCause(error)};
             throw error;
           }};
           if(spec.acceptance?.calibrationRequired&&queueIndex===0){
@@ -1402,6 +1417,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
             registeredAcceptance(spec,project(spec.projectId));
           }
           async function invoke(input,confirmReads){
+            stagePoint='before-send';
             check();
             assertCalibration();
             const policy=spec.spending;
@@ -1554,7 +1570,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
                     throw error;
                   }
                 }
-                contact=false;returned=true;
+                contact=false;returned=true;stagePoint='after-reply';
                 if(delivery){
                   if(!dispatch)c.tx(()=>{
                     const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt).proof);
@@ -1725,15 +1741,29 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
           }
           // Divide remaining calls among this round's outstanding roles. Give the
           // implementer more room for evidence gathering and writing the deliverable.
-          let turnBudget,reviewReservation;
+          let turnBudget,reviewReservation,stageProgressOptions;
           if(spec.goalMode&&access!=='none'){
-            const remaining=spec.goalLimits.maxCalls-c.q('select calls from orch_goal_runs where run=?',id).calls;
-            requireValue(remaining>0,'ゴールの呼び出し上限に達しました。');
+            const used=c.q('select calls from orch_goal_runs where run=?',id).calls;
+            requireValue(spec.goalLimits.maxCalls>used,'ゴールの呼び出し上限に達しました。');
+            const remaining=roundEnds.has(iteration)?Math.max(1,roundEnds.get(iteration)-used):spec.goalLimits.maxCalls-used;
             const weight=r=>r.role==='worker'?2:1;
             const totalWeight=spec.routes.slice(index).reduce((sum,r)=>sum+weight(r),0);
             turnBudget=Math.max(1,Math.ceil(remaining*weight(route)/totalWeight));
             if(route.role==='worker'&&spec.acceptance)
               reviewReservation={paths:spec.acceptance.paths,remaining,focused:!!focusedPaths};
+            if(planPolicy&&!qualified){
+              const ledger={role:route.role,reads:[],refused:[]};
+              const findings=priorReadsNotice(stageLedgers,route.role,path=>files.read(path).digest,{
+                named:[spec.task,...(acceptedPlan?.criteria??[]).flatMap(row=>[row.description,row.originalRequirement??'',...(row.writes??[])])],
+                exists:path=>{try{files.read(path);return true;}catch{try{files.list(path);return true;}catch{return false;}}}});
+              if(findings)prompt+='\n'+findings;
+              stageLedgers.push(ledger);
+              // Only work that must change files has a separate reading limit.
+              const waiting=new Set(blockedCriteria(acceptedPlan?.criteria??[],latestReview).map(row=>row.id));
+              const open=(acceptedPlan?.criteria??[]).filter(row=>!waiting.has(row.id)&&(row.writes?.length||row.requiredOperations.some(op=>['write','mkdir','move','rename','trash','delete'].includes(op))));
+              if(route.role==='instructor')prompt+='\n'+workerCallsNotice({remaining,turnBudget,changes:open.length>0});
+              stageProgressOptions={ledger,...(route.role==='worker'&&open.length?{exploration:{limit:explorationLimit(turnBudget),paths:open.flatMap(row=>row.writes??[])}}:{})};
+            }
           }
           if(baselineSession&&route.role==='reviewer'){
             comparison=baselineSession.review(source,iteration+1);
@@ -1800,10 +1830,10 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
                 pagePrefix:spec.reviewBaseline.pin.bodyPageKiB&&iteration===0&&!originalRequirements?.length?
                   normalPagePrefix({role:route.role,task:spec.task,criteria:acceptedPlan?.criteria,reviewContext,
                     structuredNotes:spec.reviewBaseline.structuredNotes}):undefined}:undefined;
-            output=access!=='none'?await workspaceStage({turnBudget,prompt,normalBatch,role:route.role,mode:access,files:boundedFiles,cleanupTools,operationInventory:spec.cleanupManifestVersion===1,invoke,check,record,permission:route.permission,strictActions:!!spec.goalMode,registeredPath,editMode,focusedPaths,windowed:reading.windowed,pairReviewPages,pairWorkerPages,excerptTask,compactReviewPrompt,repairSupplement,reviewContinuity:repairSession?.continuity,reviewReservation,reuseWorkerReads,batchWorkerReads,splitWorkerReads,...(route.role==='worker'?{progressWorkerReads,...(reading.editWorkerReads?{editReadTargets}:{})}:{}),precheckTest,changeReport,...(guardMutation?{guardMutation}:{}),...(planPolicy?{recordRefusals:true}:{})}):await invoke(prompt);
+            output=access!=='none'?await workspaceStage({turnBudget,prompt,normalBatch,role:route.role,mode:access,files:boundedFiles,cleanupTools,operationInventory:spec.cleanupManifestVersion===1,invoke,check,record,permission:route.permission,strictActions:!!spec.goalMode,registeredPath,editMode,focusedPaths,windowed:reading.windowed,pairReviewPages,pairWorkerPages,excerptTask,compactReviewPrompt,repairSupplement,reviewContinuity:repairSession?.continuity,reviewReservation,reuseWorkerReads,batchWorkerReads,splitWorkerReads,...(route.role==='worker'?{progressWorkerReads,...(reading.editWorkerReads?{editReadTargets}:{})}:{}),precheckTest,changeReport,...(guardMutation?{guardMutation}:{}),...(planPolicy?{recordRefusals:true}:{}),...(stageProgressOptions?{progress:stageProgressOptions}:{})}):await invoke(prompt);
           }catch(error){
             const canHandOff=spec.goalMode&&route.role==='worker'&&!spec.reviewBaseline?.batchReads&&!requireReadback&&!contact&&error instanceof WorkspaceStageError&&
-              ['turn-budget-exhausted','format-limit'].includes(error.code);
+              ['turn-budget-exhausted','format-limit','repeated-request','no-progress'].includes(error.code);
             if(!canHandOff)throw error;
             check();
             const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}');
@@ -1814,6 +1844,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
             output=['実装担当の完了報告はありません。工程の配分内で記録された変更を独立レビューに引き継ぎます。',
               ...paths.map(path=>'・'+path),'各完了条件は、レビュー担当が実物を確認して判定してください。'].join('\n');
           }
+          stagePoint='complete';
           if(qualified){
             requireValue(!qualificationViolation,'合成確認で許可外のフォルダ操作が要求されました。');
             const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}'),ops=proof.fileOperations??[],calls=proof.providerCallIntents??[];
@@ -1935,7 +1966,11 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
             if(repairSession)preparedReviewer=requireRepairEvidence(preparedReviewer,repairSession.receipt());
             if(planPolicy)preparedReviewer=enforcePrerequisites(preparedReviewer,criteria,latestReview);
           }
-        }finally{rmSync(cwd,{recursive:true,force:true});}
+        }catch(error){stageError=error;throw error;}
+        finally{
+          // A leftover temporary folder must not replace the reason for a stop.
+          try{rmSync(cwd,{recursive:true,force:true});}catch(error){if(!stageError)throw error;}
+        }
         if(spec.goalMode&&route.role==='reviewer'&&spec.cleanupManifestVersion===1){
           assertRun(id,attempt,contract,route.role);
           const current=project(spec.projectId);
@@ -1954,6 +1989,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
         }
         // Do not publish the next attempt to the error handler until its
         // reservation and lane transfer have both committed.
+        stagePoint='complete';
         const nextAttempt=c.tx(()=>{
           assertRun(id,attempt,contract,route.role);
           const currentProject=project(spec.projectId);validateRoute(currentProject,route,spec);
@@ -1983,6 +2019,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
           }
           if(route.role==='planner'&&planCorrection)attemptProof.goalPlanCorrection=planCorrection;
           if(parsedGoalPlan?.blockers)attemptProof.planBlockers=parsedGoalPlan.blockers;
+          if(parsedGoalPlan?.adjusted)attemptProof.planAdjusted=parsedGoalPlan.adjusted;
           if(instructionBrief)attemptProof.instructionBrief={...instructionBrief,attempt,approval:runRow(id).approval};
           if(requireReadback){
             requireValue(workerReadback?.pass&&workerReadback.reportDigest===hash(output)&&
@@ -2041,7 +2078,9 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
           if(finalReviewer&&spec.goalMode){
             const review=preparedReviewer;
             const goal=c.q('select iteration,calls,stalled,causes,review from orch_goal_runs where run=?',id);
-            let next=nextGoalDecision({review,...(goal.review?{previousReview:JSON.parse(goal.review)}:{}),iteration:goal.iteration+1,stalledCauses:JSON.parse(goal.causes),continueUnmet:!!spec.cleanupSelection||!!repairSession?.continuity?.early(),modelCalls:goal.calls,maxIterations:spec.goalLimits?.maxRounds??GOAL_MAX_ITERATIONS,maxModelCalls:spec.goalLimits?.maxCalls??GOAL_DEFAULT_MODEL_CALLS});
+            let next=nextGoalDecision({review,...(goal.review?{previousReview:JSON.parse(goal.review)}:{}),iteration:goal.iteration+1,stalledCauses:JSON.parse(goal.causes),continueUnmet:!!spec.cleanupSelection||!!repairSession?.continuity?.early(),modelCalls:goal.calls,maxIterations:spec.goalLimits?.maxRounds??GOAL_MAX_ITERATIONS,maxModelCalls:spec.goalLimits?.maxCalls??GOAL_DEFAULT_MODEL_CALLS,
+              ...(planPolicy?{gates:new Set(acceptedPlan.criteria.flatMap(row=>row.dependsOn??[]).filter(id=>!retriedGates.has(id)))}:{})});
+            for(const row of review.criteria)if(row.status==='unverifiable')retriedGates.add(row.id);
             if(next.state==='continue'&&repeatedQualityFailure(previousInspection,checkResult))
               next={...next,state:'held',reason:'修正後も同じテスト品質の検査で進展がないため停止しました。検出条件と候補を確認してください。'};
             previousInspection=checkResult;
@@ -2078,7 +2117,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
             return reserve(id,spec.routes[index+1].role,attempt,normalSpec(spec),spec.projectId,iteration||null);
           }
         },{retryBusyCommit:route.connection==='devin'});
-        if(nextAttempt){predecessorAttemptId=attempt;attempt=nextAttempt;}
+        if(nextAttempt){predecessorAttemptId=attempt;attempt=nextAttempt;stagePoint='prepare';}
         if(parsedGoalPlan)acceptedPlan=parsedGoalPlan;
         if(preparedReviewer)latestReview=preparedReviewer;
         if(preparedReviewer&&planPolicy)rememberReports(acceptedReports,acceptedPlan.criteria,preparedReviewer,iteration+1,prior.findLast(item=>item.role==='worker')?.output??'');
@@ -2093,6 +2132,14 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
         const proof=JSON.parse(c.q('select proof from attempts where a=?',attempt)?.proof??'{}');
         if(responseSaveFailure)proof.responseSaveFailure=responseSaveFailure;
         if(readProofFailure)proof.readProofFailure=readProofFailure;
+        // A stop without its own message. Devin's preflight and cleanup codes are
+        // recorded but were never shown, and an unclassified one hid its cause.
+        const devinText=devinFailure&&(['call-timeout','provider-empty'].includes(devinFailure.code)||devinFailure.code.startsWith('continuation-'));
+        const stageFailure=spec.goalMode&&activeRoute&&!revoked&&!contact&&!readProofFailure&&!responseSaveFailure&&!devinText&&
+          ![GoalLoopError,WorkspaceStageError,NormalReviewError,OrchestrationError].some(type=>error instanceof type)?
+          {point:stagePoint,role:c.q('select p from attempts where a=?',attempt)?.p??activeRoute.role,
+            cause:devinFailure&&!['unclassified','dispatch-busy','dispatch-failed'].includes(devinFailure.code)?{kind:'connection',code:devinFailure.code}:failureCause(error)}:null;
+        if(stageFailure)proof.stageFailure=stageFailure;
         if(devinFailure)proof.devinFailure=devinFailure;
         recordCodexFailure?.(proof,current.approval);
         if(activeRoute?.role==='planner'&&planCorrection)proof.goalPlanCorrection=planCorrection;
@@ -2122,10 +2169,11 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
         if(!contact){if(normalSpec(spec))c.u('delete from orch_normal_lanes where a=? and run=? and project=?',attempt,id,spec.projectId);else c.u('delete from slot where k=1 and a=?',attempt);}
         const explanation=responseSaveFailure&&!revoked
           ? '応答を受信しましたが、'+(responseSaveFailure.code==='busy'?'データベースの競合で':'')+'保存を確定できません。実行枠を保持しました。再送せず記録を確認してください。'
-          : !revoked&&!contact&&readProofFailure?'回答を受信しましたが、読了記録を保存できませんでした（段階 '+readProofFailure.phase+'、'+(readProofFailure.code==='busy'?'データベースの競合':'保存の失敗')+'）。結果を採用せず停止しました。'
+          : !revoked&&!contact&&readProofFailure?'回答を受信しましたが、読了記録を保存できませんでした（段階 '+readProofFailure.phase+'、'+(['database','file-system','file-check'].includes(readProofFailure.cause.kind)?causeText(readProofFailure.cause):'保存の失敗')+'）。結果を採用せず停止しました。'
           : !revoked&&devinFailure?.code==='call-timeout'?'Devin の応答が1回の上限時間を超えたため打ち切りました。結果は未確認です。自動再送は行いません。'
           : !revoked&&devinFailure?.code?.startsWith('continuation-')?'Devin への追加指示の回答を確認できませんでした。未受領として保留し、自動再送は行いません。'
           : !revoked&&devinFailure?.code==='provider-empty'?'Devin は最終回答が空のまま終了しました。未受領として保留し、自動再送は行いません。'
+          : stageFailure&&!spendingStop&&diagnostic?.localOutcome!=='timeout'?stageFailureText(stageFailure,proof.fileOperations)
           : revoked||contact?message:spendingStop?.changes?.length?
           '承認後に変更された項目：'+spendingStop.changes.join('、')+'。設定を確認してください。 '+message:
           spendingReasons[spendingStop?.code]??message;

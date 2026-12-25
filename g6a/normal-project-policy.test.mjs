@@ -658,15 +658,17 @@ test('a file goal needs the independent reviewer to read the real file in each r
  }
 });
 
+// Distinct folders use up calls. Repeating one request would stop the stage.
+const areas=p=>{const root=path.join(p.folder.root,p.folder.path);for(let i=0;i<40;i++)fs.mkdirSync(path.join(root,'area-'+i),{recursive:true});};
 test('goal call budget includes folder-operation turns and retains the last review when one call remains',async t=>{
  let workCalls=0,reviewCalls=0;
  const {s,p,enable,approve,terminal,calls}=await fixture(t,async(prompt)=>{
   if(prompt.startsWith('担当: 計画'))return JSON.stringify({action:'goal-plan',criteria:[{id:'text',description:'文章の確認',requiredOperations:[],evidence:'worker-output'}],capabilities:[],ownerDecision:{needed:false}});
   if(prompt.startsWith('担当: 実装指示'))return 'revise';
-  if(prompt.startsWith('担当: 実装'))return JSON.stringify(++workCalls%4===0?{action:'done',output:'draft'}:{action:'list',path:''});
+  if(prompt.startsWith('担当: 実装'))return JSON.stringify(++workCalls%4===0?{action:'done',output:'draft'}:{action:'list',path:'area-'+workCalls%4});
   return JSON.stringify({action:'done',output:JSON.stringify({action:'goal-review',criteria:[{id:'text',status:'unmet',cause:'issue '+(++reviewCalls),evidence:[]}]})});
  });
- enable(p.id);
+ enable(p.id);areas(p);
  const id=s.prepare(p.id,{task:'文案',goalMode:true,expectedFolderBinding:p.folder.bindingId,stageAccess:access,folderAccess:'edit'}).id;
  await approve(id);
  const run=await terminal(id);
@@ -683,22 +685,23 @@ test('audited worker changes at its local budget reach review only as incomplete
   if(prompt.startsWith('担当: 実装')){
    workerCalls++;
    if(workerCalls===1)return JSON.stringify({action:'write',path:'partial.md',before:null,content:'partial artifact'});
-   return JSON.stringify({action:'list',path:'',cursor:0,limit:100});
+   return JSON.stringify({action:'list',path:'area-'+workerCalls,cursor:0,limit:100});
   }
   reviewCalls++;
   assert.match(prompt,/実装担当の完了報告はありません/);
   return JSON.stringify({action:'goal-review',criteria:[{id:'artifact',status:'unverifiable',cause:'実装担当は途中経過を渡し、完了報告をしていない',evidence:[]}]});
  });
- enable(p.id);
+ enable(p.id);areas(p);
  const id=s.prepare(p.id,{task:'途中成果を確認',goalMode:true,goalMaxCalls:32,expectedFolderBinding:p.folder.bindingId,stageAccess:access,folderAccess:'edit'}).id;
  await approve(id);const run=await terminal(id);
  assert.equal(run.state,'held',run.reason);assert.equal(run.reason,'owner-decision-needed');
- assert.equal(workerCalls,20);assert.equal(reviewCalls,1);assert.equal(calls.length,23);
+ // A 32-call grant leaves 10 calls for a repair round, so 22 are shared here.
+ assert.equal(workerCalls,14);assert.equal(reviewCalls,1);assert.equal(calls.length,17);
  assert.equal(fs.readFileSync(path.join(p.folder.root,p.folder.path,'partial.md'),'utf8'),'partial artifact');
  const worker=c.q("select a.proof from orch_stages s join attempts a on a.a=s.attempt where s.run=? and s.role='worker'",id);
  assert.equal(JSON.parse(worker.proof).partialHandoff,true);
  assert.equal(run.stages.find(stage=>stage.role==='worker').partialHandoff,true);
- assert.deepEqual(JSON.parse(worker.proof).partialWorkerHandoff,{reason:'turn-budget-exhausted',paths:['partial.md'],operationCount:20});
+ assert.deepEqual(JSON.parse(worker.proof).partialWorkerHandoff,{reason:'turn-budget-exhausted',paths:['partial.md'],operationCount:14});
  assert.equal(run.goalProgress.criteria[0].status,'unverifiable');
  assert.equal(c.q('select count(*) n from orch_normal_lanes').n,0);
 });
@@ -743,17 +746,98 @@ test('last approved call accepts the reviewer verdict object only with matching 
      if(prompt.startsWith('担当: 実装指示'))return 'Write the map';
      if(prompt.startsWith('担当: 実装'))return JSON.stringify(++workerCalls===1?{action:'write',path:file,before:null,content}:{action:'done',output:'written'});
      if(++reviewCalls===1)return JSON.stringify({action:'read',path:file});
-     if(!prompt.includes('最後の呼び出しです。'))return JSON.stringify({action:'list',path:''});
+     if(!prompt.includes('最後の呼び出しです。'))return JSON.stringify({action:'list',path:'area-'+reviewCalls});
      return JSON.stringify({action:'done',output:{action:'goal-review',criteria:[{id:'map',status:'verified',evidence:[{kind:'read',path:file,digest:valid?digest:'d'.repeat(64)}]}]}});
    });
-   enable(p.id);
+   enable(p.id);areas(p);
    const id=s.prepare(p.id,{task:'構成図を作成して確認',goalMode:true,expectedFolderBinding:p.folder.bindingId,stageAccess:access,folderAccess:'edit'}).id;
    await approve(id);const run=await terminal(id);
-   assert.equal(calls.length,32);
+   // The last call of this round. The kept calls allow one correction of bad evidence.
+   assert.equal(calls.length,valid?22:25);
    assert.equal(run.state,valid?'completed':'held',run.reason);
    if(valid)assert.equal(run.goalProgress.criteria[0].status,'verified');
    else assert.match(run.reason,/証拠/);
  }
+});
+
+// From a real run: the first round used its whole share, then a worker with four
+// calls read three times and had to report without changing anything.
+test('a repair round after a fully used first round still writes its change',async t=>{
+ const file='report.md',first='first draft',fixed='fixed draft',sha=value=>createHash('sha256').update(value).digest('hex');
+ let round=0,step=0,role='',workerInfo=[],guidance=[];
+ const count=name=>{if(role!==name){role=name;step=0;}return ++step;};
+ const list=(who,n)=>JSON.stringify({action:'list',path:'area-'+(n+(who==='reviewer'?20:0))});
+ const {s,p,enable,approve,terminal,calls}=await fixture(t,async prompt=>{
+   if(prompt.startsWith('担当: 計画'))return JSON.stringify({action:'goal-plan',criteria:[{id:'report',description:'報告書を直す',requiredOperations:['read','write'],evidence:'read',writes:[file]}],capabilities:['read','write'],ownerDecision:{needed:false}});
+   if(prompt.startsWith('担当: 実装指示')){
+     const n=count('instructor');if(n===1)guidance.push(prompt.match(/実装担当が使える呼び出しは約(\d+)回/)?.[1]);
+     return round&&n===1?JSON.stringify({action:'read',path:file,offset:0}):JSON.stringify({action:'done',output:'報告書を直す'});
+   }
+   if(prompt.startsWith('担当: 実装')){
+     const n=count('worker'),last=prompt.includes('最後の1回は完了報告')&&/呼び出し (\d+)\/\1。/.test(prompt);
+     if(!round)return n===1?JSON.stringify({action:'write',path:file,before:null,content:first}):last?JSON.stringify({action:'done',output:'draft'}):list('worker',n);
+     workerInfo.push(/変更に使えるのは、この回を含めて残り(\d)回/.exec(prompt)?.[1]??null);
+     if(prompt.includes('残り1回です'))return JSON.stringify({action:'write',path:file,before:sha(first),content:fixed});
+     return last?JSON.stringify({action:'done',output:'fixed'}):n===1?JSON.stringify({action:'read',path:file,offset:0}):list('worker',n);
+   }
+   const n=count('reviewer');
+   if(n===1)return JSON.stringify({action:'read',path:file,offset:0});
+   if(!round){
+     if(!prompt.includes('最後の呼び出しです。'))return list('reviewer',n);
+     round=1;return JSON.stringify({action:'goal-review',criteria:[{id:'report',status:'unmet',cause:'本文が古い'}]});
+   }
+   return JSON.stringify({action:'goal-review',criteria:[{id:'report',status:'verified',evidence:[{kind:'read',path:file,observed:true}]}]});
+ });
+ enable(p.id);areas(p);
+ const id=s.prepare(p.id,{task:'報告書を直す',goalMode:true,goalMaxCalls:32,expectedFolderBinding:p.folder.bindingId,stageAccess:{...access,instructor:'read'},folderAccess:'edit'}).id;
+ await approve(id);const run=await terminal(id);
+ assert.equal(run.state,'completed',run.reason);
+ assert.equal(fs.readFileSync(path.join(p.folder.root,p.folder.path,file),'utf8'),fixed);
+ assert.ok(calls.length>22&&calls.length<=32,String(calls.length));
+ assert.deepEqual(workerInfo.filter(Boolean),['3','2','1'],'the worker is told before its last chance');
+ assert.ok(workerInfo.length>=5,'one more call than the stopped run had');
+ assert.ok(guidance.every(Boolean)&&Number(guidance[1])<Number(guidance[0]));
+});
+
+test('the instructor is not told to plan a change when no criterion needs one',async t=>{
+ for(const changes of [false,true]){
+   let notice='';
+   const {s,p,enable,approve,terminal}=await fixture(t,async prompt=>{
+     if(prompt.startsWith('担当: 計画'))return JSON.stringify({action:'goal-plan',criteria:[{id:'c',description:'報告する',requiredOperations:changes?['read','write']:[],evidence:changes?'read':'worker-output'}],capabilities:changes?['read','write']:[],ownerDecision:{needed:false}});
+     if(prompt.startsWith('担当: 実装指示')){notice=prompt;return JSON.stringify({action:'done',output:'指示'});}
+     if(prompt.startsWith('担当: 実装'))return JSON.stringify({action:'done',output:'報告'});
+     return JSON.stringify({action:'goal-review',criteria:[{id:'c',status:'unverifiable',cause:'確認終了',evidence:[]}]});
+   });
+   enable(p.id);
+   const id=s.prepare(p.id,{task:'確認する',goalMode:true,expectedFolderBinding:p.folder.bindingId,stageAccess:{...access,instructor:'read'},folderAccess:'edit'}).id;
+   await approve(id);await terminal(id);
+   assert.match(notice,/実装担当が使える呼び出しは約/);
+   assert.equal(/変更にも1回以上/.test(notice),changes);
+ }
+});
+
+test('a failure right after a verdict is recorded on the next stage, not on the reviewer',async t=>{
+ let reviews=0;
+ const {s,c,p,enable,approve,terminal}=await fixture(t,async prompt=>{
+   if(prompt.startsWith('担当: 計画'))return JSON.stringify({action:'goal-plan',criteria:[{id:'c',description:'報告する',requiredOperations:[],evidence:'worker-output'}],capabilities:[],ownerDecision:{needed:false}});
+   if(prompt.startsWith('担当: 実装指示'))return JSON.stringify({action:'done',output:'指示'});
+   if(prompt.startsWith('担当: 実装'))return JSON.stringify({action:'done',output:'報告'});
+   reviews++;return JSON.stringify({action:'goal-review',criteria:[{id:'c',status:'unmet',cause:'不足'}]});
+ });
+ enable(p.id);
+ const id=s.prepare(p.id,{task:'確認する',goalMode:true,expectedFolderBinding:p.folder.bindingId,stageAccess:access,folderAccess:'edit'}).id;
+ const prepare=c.db.prepare.bind(c.db);let failed=0;
+ c.db.prepare=sql=>{
+   if(!failed&&sql==='select calls from orch_goal_runs where run=?'&&prepare("select 1 from orch_goal_iterations s join attempts a on a.a=s.attempt where s.run=? and s.role='instructor' and a.state='reserved'").get(id)){
+     failed++;throw Object.assign(Error('locked'),{code:'ERR_SQLITE_ERROR',errcode:5});
+   }
+   return prepare(sql);
+ };
+ await approve(id);const run=await terminal(id);c.db.prepare=prepare;
+ assert.equal(failed,1);assert.equal(reviews,1);assert.equal(run.state,'held');
+ const rows=c.db.prepare("select p,json_extract(proof,'$.stageFailure') failure from attempts where j=? and json_type(proof,'$.stageFailure') is not null").all(id);
+ assert.deepEqual(rows.map(row=>[row.p,JSON.parse(row.failure)]),[['instructor',{point:'prepare',role:'instructor',cause:{kind:'database',code:'busy',errcode:5}}]]);
+ assert.match(run.reason,/準備中に停止しました（データベースの競合）。$/);
 });
 
 test('only the reviewer obtains a missing file observation in one correction phase',async t=>{

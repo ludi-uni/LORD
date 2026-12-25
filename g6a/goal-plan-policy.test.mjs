@@ -10,7 +10,7 @@ import {installNormalProjectPolicy} from './normal-project-policy.mjs';
 import {r22InsertSql,r22TransferSql,r22HoldActiveSql} from './swe2-qualification.mjs';
 import {projectFolders} from './project-folders.mjs';
 import {goalPlanCorrectionPrompt,parseGoalPlan,parseGoalPlanCorrection,GoalLoopError} from './goal-loop.mjs';
-import {acceptedReportsNotice,rememberReports,withPlanProblems,holdEarlyChanges,applyPlanPolicy,enforcePrerequisites,formalCriteriaContract,formalProgress,mutationGuard,protectedPathMentions} from './goal-plan-policy.mjs';
+import {acceptedReportsNotice,planAdjustedNotice,rememberReports,withPlanProblems,holdEarlyChanges,applyPlanPolicy,enforcePrerequisites,formalCriteriaContract,formalProgress,mutationGuard,protectedPathMentions} from './goal-plan-policy.mjs';
 import {markEmptyDevinReply,mayContinueDevin} from './orchestration-cli.mjs';
 import {workspaceStage,workspaceOperationLabels} from './trusted-workspace-stage.mjs';
 import {TrustedProjectFileError} from './trusted-project-files.mjs';
@@ -92,6 +92,66 @@ test('a correction cannot remove a declared need or prerequisite',()=>{
   const correct=criteria=>parseGoalPlanCorrection(plan(criteria),{grantedOperations:operations,previousReply,error:new GoalLoopError('invalid-criteria','x'),policy:{}});
   assert.throws(()=>correct([row('a'),row('b',{dependsOn:['a']})]),/削除/);
   assert.equal(correct([row('a'),row('b',{dependsOn:['a'],needs:['test-execution','database-read']})]).criteria[1].needs.length,2);
+});
+
+test('a gate invented by the planner neither blocks nor decides formal work',()=>{
+  // A shape that once stopped a run: W0 has no formal criterion, all others wait for it.
+  const formal=formalCriteriaContract([{id:'C1',description:'試験を作る'},{id:'C2',description:'報告する'}]);
+  const gate=row('W0',{checkOnly:true}),make=edit('W1',['a.test.mjs'],{formal:['C1'],dependsOn:['W0']});
+  const report=row('W2',{formal:['C2'],evidence:'worker-output',requiredOperations:[],checkOnly:true,dependsOn:['W1']});
+  const accept0=criteria=>applyPlanPolicy({criteria,capabilities:[],ownerDecision:{needed:false}},{formal});
+  const accepted=accept([gate,make,report],formal);
+  assert.deepEqual(accepted.criteria.map(x=>[x.id,x.dependsOn]),[['W1',undefined],['W2',undefined]]);
+  assert.deepEqual(accepted.adjusted,{omitted:[{id:'W0',description:gate.description}],ignoredOrder:['W1','W2']});
+  assert.equal(mutationGuard(accepted.criteria,undefined),null);
+  assert.match(planAdjustedNotice(accepted),/"omitted":\["W0"\]/);
+  // Even an impossible invented order needs no correction call.
+  assert.deepEqual(accept([edit('W1',['a.txt'],{formal:['C1'],dependsOn:['W9']}),report],formal).adjusted.ignoredOrder,['W1','W2']);
+  // The owner's own order still holds, and is not reported as removed.
+  const ordered=formalCriteriaContract([{id:'C1',description:'確定する'},{id:'C2',description:'直す',dependsOn:['C1']}]);
+  const kept=accept([edit('W1',['a.txt'],{formal:['C1']}),edit('W2',['b.txt'],{formal:['C2'],dependsOn:['W1']})],ordered);
+  assert.deepEqual(kept.criteria[1].dependsOn,['W1']);assert.equal(kept.adjusted,undefined);assert.equal(planAdjustedNotice(kept),'');
+  const chain=formalCriteriaContract([{id:'C1',description:'一'},{id:'C2',description:'二',dependsOn:['C1']},{id:'C3',description:'三',dependsOn:['C2']}]);
+  assert.equal(accept([edit('W1',['a'],{formal:['C1']}),edit('W2',['b'],{formal:['C2']}),edit('W3',['c'],{formal:['C3'],dependsOn:['W1']})],chain).adjusted,undefined,'an indirect owner prerequisite is not called invalid');
+  // A forgotten link on work that changes files is refused, not dropped.
+  assert.throws(()=>accept([make,report,row('W3',{requiredOperations:['read','write']})],formal),/W3.*formal/);
+  assert.throws(()=>accept0([make,report,row('W3',{requiredOperations:['purge-trash']})]),/W3.*formal/);
+  // An extra row can still say that the request is impossible.
+  const stopped=accept([row('W0',{needs:['test-execution']}),make,report],formal);
+  assert.equal(stopped.ownerDecision.needed,true);assert.deepEqual(stopped.blockers.map(x=>x.id),['W0']);
+  // Without formal criteria the plan keeps its own order.
+  assert.deepEqual(accept([gate,edit('W1',['a.txt'],{dependsOn:['W0']})]).criteria[1].dependsOn,['W0']);
+});
+
+test('a correction may drop planner gates but not a reported missing ability',()=>{
+  const formal=formalCriteriaContract([{id:'C1',description:'作る'}]),policy={formal},long='あ'.repeat(300);
+  const error=(()=>{try{parseGoalPlan(plan([row('W1',{description:long})]),{grantedOperations:operations,policy});}catch(cause){return cause;}})();
+  assert.ok(error.descriptionOverflows.length&&!error.planPolicy);
+  const correct=(before,after,cause=error)=>accept0(parseGoalPlanCorrection(plan(after),{grantedOperations:operations,previousReply:plan(before),error:cause,policy}),formal);
+  const accept0=(parsed,contract)=>applyPlanPolicy(parsed,{formal:contract});
+  const gate=row('W0',{checkOnly:true}),wide=edit('W1',['a.txt'],{formal:'C1',description:long,dependsOn:['W0']}),short=edit('W1',['a.txt'],{formal:['C1']});
+  for(const after of [[gate,short],[short]]){
+    const fixed=correct([gate,wide],after);
+    assert.deepEqual(fixed.criteria.map(x=>x.id),['W1']);
+    assert.deepEqual(fixed.adjusted.omitted,[{id:'W0',description:gate.description}],'also visible when the correction removed it');
+    assert.equal(Object.hasOwn(fixed,'dropped'),false);
+  }
+  const hidden=correct([row('W0',{description:'.planning の保存先を確認する'}),wide],[short]);
+  assert.equal(hidden.ownerDecision.needed,true,'dropping a row does not hide a protected path');
+  assert.match(correct([gate,wide],[short]).criteria[0].originalRequirement,/あ{300}/,'the shortened original stays');
+  assert.throws(()=>correct([row('W0',{needs:['test-execution']}),wide],[short]),/削除/);
+  assert.throws(()=>correct([gate,wide],[gate,edit('W5',['a.txt'],{formal:['C1']})]),/削除/,'linked rows keep their IDs');
+  // A structural refusal at the same time: a long gate can go, a string link is followed.
+  const structural=refusal([row('W0',{description:long}),edit('c1',['a.txt'],{formal:'C1',description:long})],policy);
+  assert.ok(structural.planPolicy);
+  assert.match(correct([row('W0',{description:long}),edit('c1',['a.txt'],{formal:'C1',description:long})],[short],structural).criteria[0].originalRequirement,/あ{300}/);
+  assert.match(goalPlanCorrectionPrompt({task:'t',grantedOperations:operations,error,previousReply:plan([gate,wide]),policy}),/独自の dependsOn は外して構いません/);
+});
+
+test('one formal ID may be written without a list',()=>{
+  const formal=formalCriteriaContract([{id:'C1',description:'作る'}]);
+  assert.deepEqual(accept([edit('W1',['a.txt'],{formal:'C1'})],formal).criteria[0].formal,['C1']);
+  for(const value of ['',7,{id:'C1'}])assert.throws(()=>accept([edit('W1',['a.txt'],{formal:value})],formal),/formal/);
 });
 
 test('form lines become a formal contract with clear errors',()=>{
@@ -360,6 +420,66 @@ test('dependent work waits for the review, then completes with the formal text u
   assert.equal(JSON.parse(d.core.q('select contract from orch_runs where id=?',id).contract).formalCriteria.digest,view.goalProgress.formal.digest);
 });
 
+test('a planner gate outside the formal criteria no longer stops the run before any change',async t=>{
+  const criteria=[row('W0',{description:'既存の書き方を調べる',checkOnly:true}),edit('W1',['made.txt'],{formal:['C1'],dependsOn:['W0']})];
+  let worker=0,reviewer=0;
+  const d=await desk(t,role=>{
+    if(role==='計画')return {action:'goal-plan',criteria,capabilities:operations,ownerDecision:{needed:false}};
+    if(role==='実装指示')return 'follow';
+    if(role==='実装案')return worker++?{action:'done',output:'作成した'}:{action:'write',path:'made.txt',before:null,content:'made'};
+    return reviewer++?{action:'goal-review',criteria:[{id:'W1',status:'verified',evidence:[{kind:'read',path:'made.txt',observed:true}]}]}:{action:'read',path:'made.txt',offset:0};
+  });
+  const {id,view}=await d.run('作る',{formalCriteria:[{id:'C1',description:'made.txt を作る'}],stageAccess:{planner:'edit',instructor:'none',worker:'edit',reviewer:'read'}});
+  assert.equal(view.state,'completed',view.reason);assert.equal(view.goalProgress.iteration,1);
+  assert.equal(fs.readFileSync(path.join(d.folder,'made.txt'),'utf8'),'made');
+  for(const role of ['実装指示','実装案','独立レビュー'])assert.match(d.calls.find(call=>call.role===role).prompt,/LORD_PLAN_ADJUSTED=.*W0/,role);
+  assert.doesNotMatch(d.calls.map(call=>call.prompt).join(),/LORD_PREREQUISITES/);
+  assert.match(d.calls[0].prompt,/調査・確認だけの条件を作ったりしない/);
+  assert.match(fs.readFileSync(path.join(d.folder,'docs','lord-plans',id+'.md'),'utf8'),/採用しなかった項目[\s\S]*W0　既存の書き方を調べる/);
+  assert.deepEqual(JSON.parse(d.core.q("select proof from attempts where j=? and p='planner'",id).proof).planAdjusted,{omitted:[{id:'W0',description:'既存の書き方を調べる'}],ignoredOrder:['W1']});
+  assert.deepEqual(view.goalProgress.planAdjusted.omitted.map(x=>x.id),['W0'],'the owner can see what was left out');
+});
+
+for(const clears of [true,false,'alternates'])test('an unconfirmed prerequisite gets exactly one more round, clears='+clears,async t=>{
+  const criteria=[edit('W1',['base.txt'],{formal:['C1']}),edit('W2',['value.txt'],{formal:['C2']})];
+  const formalCriteria=[{id:'C1',description:'基準値を確定する'},{id:'C2',description:'基準値に合わせる',dependsOn:['C1']}];
+  let reviews=0,step=0,last='';
+  const d=await desk(t,role=>{
+    if(role!==last){last=role;step=0;}
+    const n=step++;
+    if(role==='計画')return {action:'goal-plan',criteria,capabilities:operations,ownerDecision:{needed:false}};
+    if(role==='実装指示')return 'follow';
+    if(role==='実装案'){
+      if(n)return {action:'done',output:'完了'};
+      return reviews<2?reviews?{action:'read',path:'base.txt',offset:0}:{action:'write',path:'base.txt',before:null,content:'base'}:
+        {action:'write',path:'value2.txt',before:null,content:'x'};
+    }
+    if(!n)return {action:'read',path:'base.txt',offset:0};
+    reviews++;
+    const ok=[{kind:'read',path:'base.txt',observed:true}],first=clears==='alternates'&&reviews===2?{id:'W1',status:'unmet',cause:'内容が違う'}:reviews>1&&clears===true?{id:'W1',status:'verified',evidence:ok}:{id:'W1',status:'unverifiable',cause:'証拠が足りない（'+reviews+'）'};
+    return {action:'goal-review',criteria:[first,reviews>2?{id:'W2',status:'verified',evidence:ok}:{id:'W2',status:'unmet',cause:'前提待ち'}]};
+  });
+  const {view}=await d.run('値を直す',{formalCriteria});
+  assert.equal(reviews,clears?3:2);
+  assert.equal(view.state,clears===true?'completed':'held',view.reason);
+  if(clears!==true)assert.equal(view.reason,'確認できない条件があるため、この依頼は停止しました。確認できなかった条件：W1（証拠が足りない（'+reviews+'））。原因を確認し、条件や依頼本文を見直して新しい依頼を作成してください。');
+  assert.equal(d.lanes(),0);
+});
+
+test('the cleanup form is suggested only to a stopped request that could clean up',async t=>{
+  const stopped=async(task,stageFileActions,second='unmet')=>{
+    const d=await desk(t,role=>role==='計画'?{action:'goal-plan',criteria:[row('a',{evidence:'worker-output',requiredOperations:[]}),row('b',{evidence:'worker-output',requiredOperations:[]})],capabilities:operations,ownerDecision:{needed:false}}:
+      role==='独立レビュー'?{action:'goal-review',criteria:[{id:'a',status:'unverifiable',cause:'記録がない'},{id:'b',status:second,cause:'未達'}]}:{action:'done',output:'報告'});
+    return (await d.run(task,stageFileActions?{stageFileActions}:{})).view;
+  };
+  const trash={planner:[],worker:['trash']};
+  const [cleanup,word,permission,none]=await Promise.all([stopped('不要なファイルを整理する',trash),stopped('調査結果を整理して報告する'),stopped('値を直す',trash),stopped('不要なファイルを整理する',trash,'unverifiable')]);
+  assert.match(cleanup.reason,/a（記録がない）.*整理を続ける場合は、新しいゴール依頼で「整理状況・Git状態を確認」を選んでください。$/);
+  for(const view of [word,permission]){assert.match(view.reason,/確認できなかった条件：a（記録がない）。/);assert.doesNotMatch(view.reason,/整理/);}
+  assert.equal(none.reason,'owner-decision-needed','the page has its own text when nothing is left to redo');
+  for(const view of [cleanup,word,permission,none])assert.equal(view.hold.code,'owner-decision-needed');
+});
+
 test('a planner with edit permission cannot get ahead of the prerequisite order',async t=>{
   const stageAccess={planner:'edit',instructor:'none',worker:'edit',reviewer:'read'},early={action:'write',path:'early.txt',before:null,content:'early'};
   const criteria=[edit('W1',['base.txt'],{formal:['C1']}),edit('W2',['early.txt'],{formal:['C2'],needs:['test-execution']})];
@@ -450,4 +570,102 @@ test('a long description and a clashing ID are fixed by one correction in a real
   await d.run('値を直す',{formalCriteria:[{id:'C1',description:'確定する'}]});
   assert.equal(plans,2);assert.match(d.calls[1].prompt,/重複/);
   assert.equal(d.calls[2]?.role,'実装指示','the corrected plan is accepted');
+});
+
+test('findings pass between roles, repeats end a stage early, and calls remain for a repair',async t=>{
+  let worker=0,reviewer=0;
+  const read=(path,note)=>({action:'read',path,offset:0,...(note?{note}:{})});
+  const d=await desk(t,(role,prompt)=>{
+    if(role==='計画')return {action:'goal-plan',criteria:[edit('W1',['value.txt'])],capabilities:operations,ownerDecision:{needed:false}};
+    if(role==='実装指示')return [read('value.txt'),read('.planning/a.md','値は old'),{action:'done',output:'直す'}][worker++]??assert.fail('unexpected');
+    if(role==='実装案')return read('value.txt');
+    reviewer++;return {action:'goal-review',criteria:[]};
+  });
+  const {view,id}=await d.run('値を直す',{stageAccess:{planner:'none',instructor:'read',worker:'edit',reviewer:'read'}});
+  const workers=d.calls.filter(call=>call.role==='実装案');
+  assert.match(workers[0].prompt,/LORD_PRIOR_FINDINGS=.*値は old/);assert.match(workers[0].prompt,/"path":"\.planning\/a\.md"/);
+  assert.equal(workers.length,3);assert.equal(reviewer,0);
+  assert.equal(view.state,'held');assert.match(view.reason,/3回要求/);assert.equal(view.hold.code,'no-progress');
+  assert.equal(d.lanes(),0);
+  const reads=view.fileOperations.filter(op=>op.role==='instructor'&&op.action==='read');
+  assert.deepEqual([reads[0].offset,reads[0].end],[0,3]);
+  assert.doesNotMatch(JSON.stringify(d.core.q("select group_concat(proof) p from attempts where j=?",id).p),/値は old/,'notes are not stored as evidence');
+});
+
+test('an early stop after a change is still reviewed, and the reading limit is connected',async t=>{
+  let worker=0,reviewer=0;
+  const names=Array.from({length:12},(_,i)=>'r'+i+'.txt'),read=path=>({action:'read',path,offset:0});
+  const d=await desk(t,role=>{
+    if(role==='計画')return {action:'goal-plan',criteria:[edit('W1',['value.txt'],{requiredOperations:['read']}),edit('W2',['later.txt'],{dependsOn:['W1']})],capabilities:operations,ownerDecision:{needed:false}};
+    if(role==='実装指示')return 'follow';
+    if(role==='実装案')return [...names.slice(0,9).map(read),read('value.txt'),{action:'write',path:'value.txt',before:createHash('sha256').update('old').digest('hex'),content:'new'},read('value.txt'),read('value.txt'),read('value.txt')][worker++];
+    return reviewer++?{action:'goal-review',criteria:[{id:'W1',status:'unverifiable',cause:'報告がない'},{id:'W2',status:'unmet',cause:'前提待ち'}],ownerDecision:{needed:true,reason:'報告の確認'}}:read('value.txt');
+  });
+  for(const name of names)fs.writeFileSync(path.join(d.folder,name),name);
+  const {view}=await d.run('値を直す',{goalMaxCalls:32});
+  const refused=view.fileOperations.filter(op=>op.action==='refused');
+  assert.deepEqual(refused.map(op=>[op.path,op.reason]),[['r7.txt','exploration-limit'],['r8.txt','exploration-limit']]);
+  assert.equal(worker,14);assert.equal(reviewer,2,'the changed file reaches the review');
+  assert.equal(view.stages.find(stage=>stage.role==='worker').partialHandoff,true);
+});
+
+test('owner-fixed comparison stages receive none of the progress limits',async t=>{
+  const criteria=[row('c1',{requiredOperations:['read','write']})];let worker=0;
+  const d=await desk(t,role=>{
+    if(role==='計画')return {action:'goal-plan',criteria,capabilities:['list','read','write'],ownerDecision:{needed:false}};
+    if(role==='実装指示')return 'follow';
+    if(role==='実装案')return worker++<6?{action:'read',path:'value.txt',offset:0}:{action:'done',output:'done'};
+    return {action:'goal-review',criteria:[{id:'c1',status:'unmet',cause:'x'}]};
+  });
+  await d.run('値を直す',{goalMaxCalls:32,reviewBaseline:{paths:['value.txt'],criteria}});
+  const prompts=d.calls.filter(call=>call.role==='実装案').map(call=>call.prompt);
+  assert.match(prompts[0],/呼び出し 1\/20/,'the original share of the whole grant');
+  assert.ok(prompts.length>=7);assert.ok(prompts.every(text=>!/"note"|2回目の取得|LORD_PRIOR_FINDINGS/.test(text)));
+});
+
+test('bad evidence on the very last granted call is not corrected',async t=>{
+  let reviewer=0,round=0,worker=0;
+  const d=await desk(t,(role,prompt)=>{
+    if(role==='計画')return {action:'goal-plan',criteria:[row('c1')],capabilities:operations,ownerDecision:{needed:false}};
+    if(role==='実装指示')return 'follow';
+    if(role==='実装案')return {action:'done',output:'done '+worker++};
+    if(!prompt.includes('最後の呼び出しです。'))return {action:'list',path:'area-'+reviewer++,cursor:0,limit:100};
+    return {action:'goal-review',criteria:[round++?{id:'c1',status:'verified',evidence:[{kind:'read',path:'value.txt',digest:'d'.repeat(64)}]}:{id:'c1',status:'unmet',cause:'x'}]};
+  });
+  for(let i=0;i<40;i++)fs.mkdirSync(path.join(d.folder,'area-'+i));
+  const {view}=await d.run('確認する',{goalMaxCalls:32});
+  assert.equal(d.calls.length,32,'the second round may use every remaining call, and none is added');
+  assert.equal(view.state,'held');assert.match(view.reason,/証拠/);assert.equal(view.goalProgress.calls,32);
+});
+
+for(const goalMaxCalls of [32,128])test('later rounds get a fresh budget, waiting edits add no reading limit, and plan notes are dropped '+goalMaxCalls,async t=>{
+  let round=0,worker=0;const seen=[];
+  const names=Array.from({length:12},(_,i)=>'r'+i+'.txt'),read=path=>({action:'read',path,offset:0});
+  const first=[read('new.txt'),...names.map(read),{action:'done',output:'基準は 5'}];
+  const d=await desk(t,(role,prompt)=>{
+    if(role==='計画')return {action:'goal-plan',criteria:[row('W1',{evidence:'worker-output',requiredOperations:[]}),edit('W2',['new.txt'],{dependsOn:['W1']})],capabilities:operations,ownerDecision:{needed:false},note:'計画の私的メモ'};
+    if(role==='実装指示')return 'follow';
+    if(role==='実装案'){seen.push([round,Number(/呼び出し \d+\/(\d+)/.exec(prompt)[1])]);
+      return (round?[{action:'write',path:'new.txt',before:null,content:'5'},{action:'done',output:'基準は 5。作成した'}]:first)[worker++];}
+    if(round&&worker!==-1){worker=-1;assert.doesNotMatch(prompt,/LORD_PRIOR_FINDINGS=[^\n]*new\.txt/,'a created file is not called refused');return read('new.txt');}
+    const ok={id:'W1',status:'verified',evidence:[{kind:'worker-output',role:'worker',observed:true}]};
+    const reply={action:'goal-review',criteria:[ok,round?{id:'W2',status:'verified',evidence:[{kind:'read',path:'new.txt',observed:true}]}:{id:'W2',status:'unmet',cause:'前提待ち'}]};
+    round++;worker=0;return reply;
+  });
+  for(const name of names)fs.writeFileSync(path.join(d.folder,name),name);
+  const {view,id}=await d.run('基準に合わせる',{goalMaxCalls,stageAccess:{planner:'read',instructor:'none',worker:'edit',reviewer:'read'}});
+  assert.equal(view.state,'completed',view.reason);
+  assert.deepEqual(view.fileOperations.filter(op=>op.reason==='exploration-limit'),[],'research before the waiting edit is not limited');
+  const second=seen.find(([n])=>n===1)[1];assert.ok(goalMaxCalls===32?second>=6:second>=50&&second<=60,'the second round has its own share: '+second);
+  assert.doesNotMatch(JSON.stringify(d.core.db.prepare('select output from orch_stages where run=?').all(id)),/私的メモ/);
+});
+
+test('a plan with both a note and prose is accepted, keeping only the prose',async t=>{
+  const prompts=[],plan={action:'goal-plan',criteria:[row('c1')],capabilities:operations,ownerDecision:{needed:false},note:'私的メモ'};
+  const {workspaceStage:run,workspaceOperationLabels:names}=await import('./trusted-workspace-stage.mjs');
+  const output=await run({prompt:'P',role:'planner',mode:'read',strictActions:true,turnBudget:3,files:{},check(){},record(){},recordRefusals:true,progress:{ledger:{reads:[],refused:[]}},
+    permission:{operations:[names.list,names.read],expires:Date.now()+60000},invoke:async input=>{prompts.push(input);return JSON.stringify(plan)+'\n\n補足: 手順を確認する';}});
+  assert.equal(prompts.length,1);assert.doesNotMatch(output,/私的メモ/);
+  const parsed=parseGoalPlan(output,{grantedOperations:operations,policy:{}});
+  assert.equal(parsed.criteria.length,1);assert.match(parsed.notes,/手順を確認する/);
 });

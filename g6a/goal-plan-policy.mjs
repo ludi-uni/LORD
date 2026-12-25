@@ -10,6 +10,7 @@ const fail=message=>{throw Object.assign(new GoalLoopError('invalid-criteria',me
 // The only refusals a correction may answer by changing prerequisites.
 const failOrder=(message,planEdges)=>{throw Object.assign(new GoalLoopError('invalid-criteria',message),{planPolicy:true,planOrder:true,...(planEdges?{planEdges}:{})});};
 const mutating=new Set(['write','mkdir','move','rename','trash','delete']);
+const observing=new Set(['list','read','inspect','cleanup-status']);
 const dispositions=new Set(['target','held','excluded']);
 const needLabels={
   'test-execution':'試験の実行',
@@ -106,11 +107,15 @@ function prerequisites(criteria,id,found=new Set()){
 
 // Structural mistakes throw and may use the existing single correction. Work
 // that cannot succeed under the approved scope is returned as an owner stop.
-export function applyPlanPolicy(plan,{formal,limits}={}){
+export function applyPlanPolicy({dropped=[],...plan},{formal,limits}={}){
   if(plan.ownerDecision.needed)return plan;
   let criteria=plan.criteria.map(row=>({...row,...(row.writes?{writes:writeTargets(row)}:{})}));
   if(formal)criteria=bindFormal(criteria,formal);
   else if(criteria.some(row=>row.formal))fail('この依頼には正式な完了条件が登録されていません。formal を外してください。');
+  // Rows outside the formal criteria cannot decide a pass, but one may still
+  // report that the work is impossible. Keep them for the blockers below only.
+  const extras=formal?[...criteria.filter(row=>!row.formal?.length),...dropped]:[];
+  if(formal)criteria=criteria.filter(row=>row.formal?.length);
   requireOrder(criteria);
   if(criteria.some(row=>row.dependsOn?.length)){
     const needed=new Set(criteria.flatMap(row=>row.dependsOn??[]));
@@ -131,14 +136,16 @@ export function applyPlanPolicy(plan,{formal,limits}={}){
   }
   requireDepth(criteria,limits);
   const blockers=[];
-  for(const row of criteria){
+  for(const row of [...criteria,...extras]){
     const avoided=(row.avoids??[]).flatMap(protectedTokens);
     const refused=new Set(protectedTokens([row.description,row.originalRequirement??''].join('\n')).filter(item=>!avoidedBy(avoided,item)).map(item=>item.path));
     for(const path of row.writes??[])try{trustedRelativeParts(path);}catch{refused.add(path);}
     if(refused.size)blockers.push({id:row.id,reason:'protected-path',paths:[...refused]});
     for(const need of row.needs??[])blockers.push({id:row.id,reason:'missing-capability',need});
   }
-  const next={...plan,criteria};
+  const omitted=extras.map(({id,description})=>({id,description}));
+  const ignored=formal?plan.criteria.filter(row=>row.formal?.length&&row.dependsOn?.some(id=>!prerequisites(criteria,row.id).has(id))).map(row=>row.id):[];
+  const next={...plan,criteria,...(omitted.length||ignored.length?{adjusted:{omitted,ignoredOrder:ignored}}:{})};
   if(!blockers.length)return next;
   const lines=blockers.map(item=>item.reason==='protected-path'?
     '条件 '+item.id+'：'+item.paths.join('、')+' は保護されたパスのため、担当は操作できません。':
@@ -147,11 +154,17 @@ export function applyPlanPolicy(plan,{formal,limits}={}){
     '必要な内容を依頼に添付するか、条件を見直して新しい依頼を作成してください。'}};
 }
 
+// The planner's own text still shows what the host left out.
+export const planAdjustedNotice=({adjusted}={})=>adjusted?'LORD_PLAN_ADJUSTED='+JSON.stringify({omitted:adjusted.omitted.map(row=>row.id),ignoredOrder:adjusted.ignoredOrder})+
+  '\n計画の返答のうち、omitted の条件と、ignoredOrder の条件に書かれた独自の前提は無効です。順序は所有者の正式な条件だけで決まります。これらを合格の対象や、変更を待つ理由にしないでください。必要な調査は、対応する条件の作業に含めます。':'';
+
+// Order comes only from the owner's criteria. A gate invented by the planner
+// once held back every change of a run until it stopped.
 function bindFormal(criteria,{items}){
   const byId=new Map(items.map(item=>[item.id,item])),lower=new Set(items.map(item=>item.id.toLowerCase()));
   const work=new Map();
   for(const row of criteria){
-    if(row.writes?.length&&!row.formal?.length)fail('条件 '+row.id+' はファイルを変更します。対応する正式な条件を formal に指定してください。');
+    if((row.writes?.length||row.requiredOperations.some(op=>!observing.has(op)))&&!row.formal?.length)fail('条件 '+row.id+' はファイルを変更します。対応する正式な条件を formal に指定してください。');
     if(lower.has(row.id.toLowerCase()))fail('作業用の条件ID '+row.id+' は正式な条件と重複しています。W1 など別のIDにしてください。');
     for(const id of row.formal??[]){
       const item=byId.get(id);
@@ -164,14 +177,14 @@ function bindFormal(criteria,{items}){
   if(missing.length)fail('正式な条件 '+missing.join('、')+' に対応する条件がありません。各条件の formal に正式なIDを指定してください。');
   return criteria.map(row=>{
     if(!row.formal?.length)return row;
-    const linked=row.formal.map(id=>byId.get(id)),before=new Set(row.dependsOn??[]);
+    const linked=row.formal.map(id=>byId.get(id)),before=new Set(),{dependsOn,...rest}=row;
     for(const id of linked.flatMap(item=>item.dependsOn??[]))for(const prior of work.get(id)){
       if(prior===row.id)fail('条件 '+row.id+' は、前後関係のある正式な条件を兼ねられません。');
       before.add(prior);
     }
     // The reviewer already judges against originalRequirement, not the summary.
     const original=linked.map(item=>item.id+'：'+item.description).concat(row.originalRequirement??[]).join('\n');
-    return {...row,...(before.size?{dependsOn:[...before].sort()}:{}),originalRequirement:original};
+    return {...rest,...(before.size?{dependsOn:[...before].sort()}:{}),originalRequirement:original};
   });
 }
 
