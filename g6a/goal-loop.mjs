@@ -95,7 +95,7 @@ function planExtras(row){
   const extras={};
   for(const key of extraFields){
     if(!Object.hasOwn(row,key))continue;
-    const value=row[key];
+    const value=key==='formal'&&typeof row[key]==='string'?[row[key]]:row[key];
     if(!Array.isArray(value)||value.length>32||new Set(value).size!==value.length||
       !value.every(item=>typeof item==='string'&&item.trim()&&bytes(item)<=512)||
       key==='needs'&&!value.every(item=>planNeeds.includes(item)))
@@ -110,10 +110,11 @@ function planExtras(row){
 }
 const extendedPlanGuidance=({formal,restricted=[]}={})=>[
   '各条件には必要な時だけ次の項目を追加できます。dependsOn は先に確認が必要な条件ID、writes は変更するファイル、needs は不足している能力（'+planNeeds.join('、')+'）、avoids は「触れない」と述べただけの保護パスです。',
-  '先に調査や基準の確定が必要なら、別の条件に分けて dependsOn で結び、前提と後続の全条件に writes（具体的な相対パス）を指定してください。前提の成果物は別のファイルにし、報告だけなら evidence を worker-output にします。変更を伴わない確認には、途中の条件でも writes の代わりに "checkOnly":true を指定してください。'+(formal?'計画が受理されるまでファイルは変更できません。':'後続の成果物を計画の前に変更すると、計画は停止します。')+'前提はレビューの合格後に成立します。',
+  ...(formal?['条件の順序は、正式な条件の dependsOn だけで決まります。計画で dependsOn を加えたり、正式な条件に対応しない調査・確認だけの条件を作ったりしないでください。必要な調査は、対応する条件の作業に含めます。']:[]),
+  (formal?'正式な条件に前提がある場合は、':'先に調査や基準の確定が必要なら、別の条件に分けて dependsOn で結び、')+'前提と後続の全条件に writes（具体的な相対パス）を指定してください。前提の成果物は別のファイルにし、報告だけなら evidence を worker-output にします。変更を伴わない確認には、途中の条件でも writes の代わりに "checkOnly":true を指定してください。'+(formal?'計画が受理されるまでファイルは変更できません。':'後続の成果物を計画の前に変更すると、計画は停止します。')+'前提はレビューの合格後に成立します。',
   '試験の実行・データベースの参照・実行枠の解放・外部送信が達成に必要なら、コードの作成だけに条件を弱めず、needs に書いてください。',
   ...(restricted.length?['依頼にある次のパスは保護されており、どの担当も操作できません: '+restricted.join('、')+'。達成に必要なら ownerDecision で停止してください。']:[]),
-  ...(formal?['所有者が登録した正式な条件は変更できません。disposition が target の全件に対応する作業用の条件を W1 などの別IDで作り、formal に正式なIDを指定してください。held と excluded は合格対象にしません。',
+  ...(formal?['所有者が登録した正式な条件は変更できません。disposition が target の全件に対応する作業用の条件を W1 などの別IDで作り、正式なIDを "formal":["C1"] のように配列で指定してください。held と excluded は合格対象にしません。',
     '正式な条件: '+JSON.stringify(formal.items)]:[])
 ];
 const readMap=observedReads=>{
@@ -190,6 +191,7 @@ export function goalPlanCorrectionPrompt({task,grantedOperations,error,previousR
       JSON.stringify({paths:registered.paths,checks:registered.checks})]:[]),
     'この訂正ではファイル操作や外部ツールを使わず、次の許可済み操作の範囲で計画JSONだけを1件返してください: '+operations.join(', ')+'.',
     '元の到達目標、各条件のID・達成内容・独立確認の要件を保持し、条件を削除したり実装報告だけに置き換えたりしないでください。条件ごとに、evidence と requiredOperations が両立するよう訂正してください。worker-output は実装担当の本文だけを根拠にする条件に使えます。ファイル操作の結果を独立レビューで確認する条件は read、list、または cleanup を使ってください。',
+    ...(policy?.formal?['ただし、正式な条件に対応せず needs もない条件と、計画独自の dependsOn は外して構いません。その場合も capabilities は変えないでください。']:[]),
     goalDescriptionGuidance,
     ...(error.descriptionOverflows?.length?[
       error.planPolicy&&policy?.formal?'超過した説明を短くし、指摘された構成も同時に直してください。所有者判断と正式な条件は維持し、訂正後の計画全体を返してください。':
@@ -266,8 +268,12 @@ export function parseGoalPlanCorrection(text,{grantedOperations,previousReply,er
   if(owner?.needed===true&&(current?.ownerDecision?.needed!==true||
     typeof current.ownerDecision.reason!=='string'||current.ownerDecision.reason.trim()!==owner.reason.trim()))
     fail('invalid-owner-decision','訂正で所有者判断を削除または弱めることはできません。');
+  // With formal criteria the host ignores planner-made gates, so a correction may
+  // drop them. A row that reports a missing ability must stay.
+  const removable=row=>!!policy?.formal&&![].concat(row?.formal??[]).length&&![].concat(row?.needs??[]).length;
   if(Array.isArray(previous?.criteria)&&Array.isArray(current?.criteria)){
-    const ids=previous.criteria.map(row=>row?.id);
+    const listed=new Set(current.criteria.map(row=>row?.id));
+    const ids=previous.criteria.filter(row=>!removable(row)||listed.has(row?.id)).map(row=>row?.id);
     // The host rechecks coverage of the owner's formal criteria, so renaming or
     // splitting work rows cannot weaken them.
     if(!(error.planPolicy&&policy?.formal)&&ids.length&&ids.length<=12&&ids.every(criterionId)&&new Set(ids).size===ids.length&&
@@ -275,6 +281,10 @@ export function parseGoalPlanCorrection(text,{grantedOperations,previousReply,er
       fail('invalid-criteria','訂正で既存の完了条件IDを削除または変更できません。');
   }
   const parsed=validatePlanEnvelope(corrected,grantedOperations,!!policy);
+  // Rows a correction drops stay visible, and the host still checks them.
+  const dropped=(Array.isArray(previous?.criteria)?previous.criteria:[]).filter(row=>criterionId(row?.id)&&typeof row.description==='string'&&
+    removable(row)&&!parsed.criteria.some(item=>item.id===row.id)).map(({id,description})=>({id,description:description.trim()}));
+  if(dropped.length)parsed.dropped=dropped;
   // A correction never drops a declared need. Prerequisites may change only when
   // the host refused the plan's structure and will check the new order itself.
   if(policy&&Array.isArray(previous?.criteria)&&!parsed.ownerDecision.needed){
@@ -282,7 +292,7 @@ export function parseGoalPlanCorrection(text,{grantedOperations,previousReply,er
     for(const prior of previous.criteria){
       const row=parsed.criteria.find(item=>item.id===prior?.id),listed=key=>Array.isArray(prior?.[key])?prior[key]:[];
       if(listed('needs').some(need=>planNeeds.includes(need)&&!(row?row.needs?.includes(need):needs.has(need)))||
-        !(error.planPolicy&&policy.formal)&&listed('dependsOn').some(id=>!row?.dependsOn?.includes(id)&&
+        !policy.formal&&listed('dependsOn').some(id=>!row?.dependsOn?.includes(id)&&
           !(error.planOrder&&(!error.planEdges||error.planEdges.some(([from,to])=>from===prior.id&&to===id)))))
         fail('invalid-criteria','訂正で完了条件 '+prior.id+' の前提や不足している能力を削除できません。');
     }
@@ -293,8 +303,9 @@ export function parseGoalPlanCorrection(text,{grantedOperations,previousReply,er
     // still serves the same formal criterion; refuse if none does.
     for(const {id} of error.descriptionOverflows){
       const prior=previous.criteria.find(row=>row.id===id);
-      const linked=parsed.criteria.filter(row=>row.formal?.some(key=>prior.formal?.includes(key)));
+      const linked=parsed.criteria.filter(row=>row.formal?.some(key=>[].concat(prior.formal??[]).includes(key)));
       const rows=linked.length?linked:parsed.criteria.filter(row=>row.id===id);
+      if(!rows.length&&removable(prior))continue;
       if(!rows.length)fail('invalid-criteria','訂正で完了条件 '+id+' の内容を引き継ぐ条件がありません。');
       for(const row of rows)row.originalRequirement=[row.originalRequirement,prior.description].filter(Boolean).join('\n');
     }
@@ -425,13 +436,17 @@ export function parseGoalReview(text,{criteria,observedReads=[],observedLists=[]
   return {criteria:reviewContinuity?.reconcile?.(result)??result};
 }
 
-export function nextGoalDecision({review,previousReview,iteration,stalledCauses=[],continueUnmet=false,maxIterations=GOAL_MAX_ITERATIONS,modelCalls=0,maxModelCalls=GOAL_DEFAULT_MODEL_CALLS}={}){
+export function nextGoalDecision({review,previousReview,iteration,stalledCauses=[],continueUnmet=false,maxIterations=GOAL_MAX_ITERATIONS,modelCalls=0,maxModelCalls=GOAL_DEFAULT_MODEL_CALLS,gates}={}){
   if(!review||!Array.isArray(review.criteria)||!review.criteria.length||previousReview!==undefined&&(!previousReview||!Array.isArray(previousReview.criteria))||!Number.isInteger(iteration)||iteration<1||!Array.isArray(stalledCauses)||!Number.isInteger(modelCalls)||!Number.isInteger(maxIterations)||!Number.isInteger(maxModelCalls))fail('invalid-state','反復状態を確認してください。');
   if(review.ownerDecision?.needed===true)return {state:'held',reason:review.ownerDecision.reason,stalledCauses};
   if(review.criteria.every(row=>row.status==='verified'))return {state:'completed',reason:'all-verified',stalledCauses:[]};
   if(modelCalls>=maxModelCalls)return {state:'held',reason:'call-limit',stalledCauses};
   const causes=review.criteria.filter(row=>row.status!=='verified').map(row=>row.cause);
-  if(review.criteria.some(row=>row.status==='unverifiable')&&(!continueUnmet||!review.criteria.some(row=>row.status==='unmet')))return {state:'held',reason:'owner-decision-needed',stalledCauses:causes};
+  // Other work waits for a gate. One that could not be confirmed gets another
+  // round before the owner is asked. The caller removes gates already retried.
+  const unclear=review.criteria.filter(row=>row.status==='unverifiable');
+  const recheck=unclear.length>0&&unclear.every(row=>gates?.has(row.id));
+  if(unclear.length&&!recheck&&(!continueUnmet||!review.criteria.some(row=>row.status==='unmet')))return {state:'held',reason:'owner-decision-needed',stalledCauses:causes};
   // Store one deterministic signature per review. A run stops only after the
   // exact outstanding cause set recurs three times in a row.
   const signature=review.criteria.filter(row=>continueUnmet?row.status==='unmet':row.status!=='verified').map(row=>row.id+'\u001e'+row.cause).sort().join('\u001f');

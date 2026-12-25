@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import {enableNormalDevinWorkspace} from './normal-devin-workspace.mjs';
 import {createServer} from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
 import {Core} from '../g2/core.mjs';
@@ -31,7 +32,9 @@ function desk(t,options={}){
       return 'accepted';
     }
   })));
-  const s=projectOrchestration(c,adapters);
+  // The default workspace code edits the real Devin profile of this machine.
+  const workspace=()=>({enabled:true,identity:{dev:'1',ino:'2'},workspace:'fixture',availableForStart:true});
+  const s=projectOrchestration(c,adapters,undefined,undefined,{enable:workspace,status:workspace,disable(){}});
   for(const id of ['first','second'])s.registerConnection({id,previous:[],classifications:['oss']});
   const p=s.registerProject({name:'budget',classification:'oss',allowed:['first','second'],
     roles:{planner:'first',worker:'first',reviewer:'first'}});
@@ -655,4 +658,8 @@ for(const lasting of [false,true])test('busy Codex pre-send commit never repeats
   assert.equal(run.spending.calls,lasting?0:4);
   assert.equal(run.spending.unresolved,0);assert.equal(f.sent(),lasting?0:4);
   assert.equal(f.s.parallelStatus().used,0);
+});
+
+test('a test run cannot change the real Devin profile of this machine',()=>{
+  assert.throws(()=>enableNormalDevinWorkspace('00000000-0000-4000-8000-000000000001'),/試験から/);
 });

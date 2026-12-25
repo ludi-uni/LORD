@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const fail=message=>{throw Error(message);};
@@ -136,6 +137,9 @@ export function normalDevinWorkspaceStatus(projectId,{env=process.env,expectedId
 }
 
 export function enableNormalDevinWorkspace(projectId,{env=process.env}={}){
+  // Test runs once filled this machine's real trust list and stopped Devin.
+  if(process.env.NODE_TEST_CONTEXT&&typeof env.LOCALAPPDATA==='string'&&winPath(env.LOCALAPPDATA)===winPath(path.join(os.homedir(),'AppData','Local')))
+    fail('試験から実際のDevin設定は変更できません。');
   const p=paths(projectId,env);
   if(fs.existsSync(p.workspace))fail('同じIDのDevin作業フォルダが既にあります。');
   const trust=readTrust(p.trustFile),alreadyTracked=exactTrust(trust,p.workspace);

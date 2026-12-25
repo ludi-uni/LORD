@@ -815,6 +815,7 @@ function ExecutionSummary({run}){
     {draft&&<CapabilityPreflight report={run.capabilityPreflight}/>}
     {draft&&array(run.restrictedPaths).length>0&&<p className="notice" role="status">依頼にある {run.restrictedPaths.join('、')} は保護されたパスです。担当は読み書きできません。必要な内容は依頼本文に記載してください。</p>}
     {array(progress?.formal?.items).length>0&&<><p><strong>正式な完了条件</strong>{!draft&&(progress.formal.complete?'　全件確認済み':'　未完了')}</p><ul>{progress.formal.items.map(item=><li key={item.id}>{item.id}：{item.description}（{item.verified?'合格':formalScopeLabels[item.disposition]}）</li>)}</ul></>}
+    {array(progress?.planAdjusted?.omitted).length>0&&<><p>計画担当が加えた次の条件は、正式な条件に対応しないため合否に使っていません。</p><ul>{progress.planAdjusted.omitted.map(item=><li key={item.id}>{item.id}：{item.description}</li>)}</ul></>}
     {recommendation&&<p className="muted" role="status">工程の目安　<strong>{recommendation.label}</strong>　{recommendation.reason} 実行設定は変わりません。</p>}
     {run.goalMode&&<>
       <p>{draft?'同じ担当・権限で、未達の条件を再実装・再レビューします。直近のレビュー指摘が担当者に共有されます。':run.task}</p>

@@ -365,6 +365,17 @@ test('goal progression completes only after verified evidence and holds on limit
  assert.deepEqual(nextGoalDecision({review:progress,previousReview:prior,iteration:2,stalledCauses:['old','old']}).stalledCauses,['other\u001estill waiting']);
 });
 
+test('only a prerequisite that could not be confirmed earns one more round',()=>{
+ const review=(gate,other='unmet')=>({criteria:[{id:'a',status:gate,cause:'証拠不足'},{id:'b',status:other,cause:'前提待ち'}]}),gates=new Set(['a']);
+ assert.equal(nextGoalDecision({review:review('unverifiable'),iteration:1,gates}).state,'continue');
+ assert.equal(nextGoalDecision({review:review('unverifiable'),iteration:1}).reason,'owner-decision-needed');
+ assert.equal(nextGoalDecision({review:review('unverifiable'),iteration:1,gates:new Set(['b'])}).reason,'owner-decision-needed');
+ assert.equal(nextGoalDecision({review:review('unverifiable','unverifiable'),iteration:1,gates}).reason,'owner-decision-needed');
+ assert.equal(nextGoalDecision({review:review('unverifiable'),previousReview:review('unmet'),iteration:3,gates:new Set()}).reason,'owner-decision-needed','a gate already retried asks the owner');
+ assert.equal(nextGoalDecision({review:review('unverifiable'),iteration:1,gates,modelCalls:GOAL_DEFAULT_MODEL_CALLS}).reason,'call-limit');
+ assert.equal(nextGoalDecision({review:{...review('unverifiable'),ownerDecision:{needed:true,reason:'判断'}},iteration:1,gates}).reason,'判断');
+});
+
 test('an explicit cleanup request can fix unmet work while historical evidence stays unverifiable',()=>{
  const review={criteria:[{id:'history',status:'unverifiable',cause:'事前の調査記録がない'},{id:'index',status:'unmet',cause:'索引に追記が必要'}]};
  assert.equal(nextGoalDecision({review,iteration:1}).reason,'owner-decision-needed');

@@ -8,6 +8,7 @@ import {applyTextEdits,TextEditError} from './text-edits.mjs';
 import {editExcerpts} from './edit-excerpts.mjs';
 import {captureGoalBatch,readGoalBatchPages} from './normal-goal-batch.mjs';
 import {bodyPages} from './normal-body-pages.mjs';
+import {progressGuide,stageProgress} from './goal-progress.mjs';
 import {confirmedBodyPages} from './normal-confirmed-pages.mjs';
 export const strictWorkspaceTurnLimit=GOAL_MAX_MODEL_CALLS;
 export const workspaceOperationLabels=Object.freeze({
@@ -104,16 +105,16 @@ function operationRefusal(error,detailed){
   if(!detailed)return {code:'request',message:'操作できません。権限・パス・上限・変更前の内容を確認してください。'};
   if(error instanceof TrustedProjectFileError)return {code:error.code,message:error.code==='protected-path'?
     '操作できません。保護されたパスのため、この依頼のどの担当も操作できません。別の方法で再試行せず、未取得として報告してください。':
-    error.code==='prerequisite'||error.code==='version'||error.code==='alias'||error.code==='in-use'?error.message:'操作できません。'+error.message};
+    error.code==='prerequisite'||error.code==='version'||error.code==='alias'||error.code==='in-use'||error.code==='exploration-limit'||error.code==='repeated'?error.message:'操作できません。'+error.message};
   if(['ENOENT','ENOTDIR'].includes(error?.code))return {code:'not-found',message:'操作できません。対象が見つかりません。'};
   return {code:'request',message:'操作できません。権限・パス・上限・変更前の内容を確認してください。'};
 }
 
-function compactHistoryResult(value){
+function compactHistoryResult(value,noted=false){
   if(!value||typeof value!=='object')return value;
   const evidence=value.evidence?{evidence:value.evidence}:{};
   if(typeof value.content==='string'){
-    return {path:value.path,digest:value.digest,next:value.next??null,...evidence,omitted:'本文は省略。必要なら同じ path と offset から読み直してください。'};
+    return {path:value.path,digest:value.digest,next:value.next??null,...evidence,omitted:noted?'本文は省略。要点は note。':'本文は省略。必要なら同じ path と offset から読み直してください。'};
   }
   if(Array.isArray(value.entries)){
     return {path:value.path,next:value.next??null,count:value.entries.length,...evidence,...(value.inventoryDigest?{inventoryDigest:value.inventoryDigest}:{})};
@@ -130,7 +131,7 @@ function historyForPrompt(history,prefix){
   if(byteSize(full)<=available)return full;
   const marker={summary:'以前の操作結果はコンテキスト上限のため要約されています。必要な本文は同じ path と offset から読み直してください。'};
   let remaining=available-byteSize(JSON.stringify([marker]));
-  const summaries=history.map(item=>owns(item,'result')?{...item,result:compactHistoryResult(item.result)}:item);
+  const summaries=history.map(item=>owns(item,'result')?{...item,result:compactHistoryResult(item.result,!!item.note)}:item);
   const chosen=new Array(history.length);
   function retain(index,item){
     const cost=byteSize(JSON.stringify(item))+1;
@@ -679,7 +680,7 @@ function finalReadProgress(paths){
   return {record,annotate};
 }
 
-export async function workspaceStage({prompt,role,mode,files,normalBatch,invoke,check,record,permission,strictActions=false,turnBudget=workspaceTurnLimit,cleanupTools=null,reviewReferences=[],correctingReview=false,operationInventory=false,registeredPath,editMode,focusedPaths,windowed=false,pairReviewPages=false,pairWorkerPages=false,excerptTask,compactReviewPrompt,repairSupplement,reviewContinuity,reviewReservation,reuseWorkerReads=false,batchWorkerReads=false,splitWorkerReads=false,progressWorkerReads=false,editReadTargets,precheckTest,changeReport,guardMutation,recordRefusals=false}){
+export async function workspaceStage({prompt,role,mode,files,normalBatch,invoke,check,record,permission,strictActions=false,turnBudget=workspaceTurnLimit,cleanupTools=null,reviewReferences=[],correctingReview=false,operationInventory=false,registeredPath,editMode,focusedPaths,windowed=false,pairReviewPages=false,pairWorkerPages=false,excerptTask,compactReviewPrompt,repairSupplement,reviewContinuity,reviewReservation,reuseWorkerReads=false,batchWorkerReads=false,splitWorkerReads=false,progressWorkerReads=false,editReadTargets,precheckTest,changeReport,guardMutation,recordRefusals=false,progress:progressOptions}){
   const continuity=role==='reviewer'&&strictActions&&mode==='read'&&repairSupplement?reviewContinuity:null;
   const writable=['planner','worker'].includes(role)&&mode==='edit',reads=new Map(),lists=new Map(),inspections=new Map(),history=[];
   const maximumTurns=strictActions?strictWorkspaceTurnLimit:workspaceTurnLimit;
@@ -783,6 +784,8 @@ export async function workspaceStage({prompt,role,mode,files,normalBatch,invoke,
   if(focus&&diffWrite&&!reportChanges)guide.push('更新済みの本文は省略します。write の成功記録を確認し、必要な変更がすべて済んだら done を返します。不足する内容だけ read で再取得してください。');
   if(focus&&windowed)guide.push('履歴の omitted は既読ページの本文を省いた印です。続きは next、必要な箇所の再読は同じ path と offset を指定します。未読の続きは必ず最後まで確認してください。');
   const pageHint=paired?'read では同じファイルの連続した最大2ページをまとめて返します。続きは文字数を推測せず、必ず直前の next の値から読んでください。':'';
+  const tracker=progressOptions&&strictActions?stageProgress(progressOptions,role):null;
+  if(tracker)guide.push(progressGuide);
   let reserve;
   if(reviewReservation&&role==='worker'&&writable&&strictActions){
     check();
@@ -790,11 +793,12 @@ export async function workspaceStage({prompt,role,mode,files,normalBatch,invoke,
   }
   for(let turn=1;turn<=turnBudget;turn++){
     check();
+    if(turn>1&&tracker?.turn())throw new WorkspaceStageError('no-progress','新しい読み取りや変更のない呼び出しが続いたため、この工程を停止しました。操作記録を確認し、依頼の範囲を分けてください。');
     if(reserve){
       turnBudget=Math.min(turnBudget,reserve.limit());
       if(turn>turnBudget)throw new WorkspaceStageError('turn-budget-exhausted','レビューに必要な読み取りと判定の呼び出し枠が不足しています。');
     }
-    const turnInfo='呼び出し '+turn+'/'+turnBudget+'。最後の1回は完了報告に使います。';
+    const turnInfo='呼び出し '+turn+'/'+turnBudget+'。最後の1回は完了報告に使います。'+(tracker?.changeInfo(turnBudget-turn)??'');
     const changes=reportChanges?changeReport.status():null;
     const prefixFor=(currentReads,delivering=false,deliveryTurn=turn)=>{
       const finalReview=!delivering&&role==='reviewer'&&strictActions&&turn===turnBudget;
@@ -966,6 +970,8 @@ export async function workspaceStage({prompt,role,mode,files,normalBatch,invoke,
       pendingRead=undefined;
     }
     let op=decodeReply(raw);
+    let noted=tracker&&typeof op?.note==='string',planNotes='';
+    if(tracker)op=tracker.note(op,history);
     const needsNext=!!supplied?.marker?.next;
     const exactNext=op?.action==='read-next'&&fields(op,['action']);
     // A valid completion report must reach the registered final-read policy.
@@ -999,8 +1005,11 @@ export async function workspaceStage({prompt,role,mode,files,normalBatch,invoke,
     continuation=null;
     if(!op&&role==='planner'&&strictActions){
       try{
-        const {value}=decodePlanEnvelope(raw);
-        if(value?.action==='goal-plan')op=value;
+        const {value,notes}=decodePlanEnvelope(raw);
+        if(value?.action==='goal-plan'){
+          op=value;
+          if(tracker&&typeof value.note==='string'){noted=true;planNotes=notes??'';op=tracker.note(value,history);}
+        }
       }catch(error){if(!(error instanceof GoalLoopError))throw error;}
     }
     if(continuity){
@@ -1042,7 +1051,7 @@ export async function workspaceStage({prompt,role,mode,files,normalBatch,invoke,
         history.push({error:'計画担当は {"action":"goal-plan","criteria":[...],"capabilities":[...],"ownerDecision":{...}} の1件だけを返してください。'});
         continue;
       }
-      return raw;
+      return noted?JSON.stringify(op)+(planNotes?'\n\n'+planNotes:''):raw;
     }
     if(op.action==='done'){
       const reviewerShorthand=role==='reviewer'&&strictActions&&fields(op,['action','criteria','ownerDecision'])&&Array.isArray(op.criteria);
@@ -1073,6 +1082,8 @@ export async function workspaceStage({prompt,role,mode,files,normalBatch,invoke,
     try{
       const waiting=guardMutation&&mutatingActions.has(op.action)?guardMutation(op.action,typeof op.path==='string'?op.path:''):null;
       if(waiting)throw new TrustedProjectFileError(waiting,{code:'prerequisite'});
+      const spent=tracker?.blocked(op);
+      if(spent)throw new TrustedProjectFileError(spent,{code:'exploration-limit'});
       if(op.action==='cleanup-status'&&cleanup&&Object.keys(op).length===1){
         check();const report=await cleanupTools.status();check();
         const stamp=digest(report);
@@ -1110,7 +1121,11 @@ export async function workspaceStage({prompt,role,mode,files,normalBatch,invoke,
           const page=listPage(response,op.cursor??0,limit);
           if(!lists.has(response.path)||page.cursor===0)lists.set(response.path,new Map());
           lists.get(response.path).set(page.cursor,page);
+          const repeated=tracker?.listed({path:response.path,cursor:page.cursor,digest:page.digest,names:response.entries.map(entry=>entry.path)});
+          if(repeated?.stop)throw new WorkspaceStageError('repeated-request',repeated.stop);
+          if(repeated?.refuse)throw new TrustedProjectFileError(repeated.refuse,{code:'repeated'});
           audit({action:'list',path:response.path,...page,count:response.entries.length});
+          if(repeated?.warning)response={...response,repeated:repeated.warning};
           const complete=completeLists(lists).find(item=>item.path===response.path);
           if(role==='reviewer'&&complete){
             response={...response,evidence:{kind:'list',path:complete.path,observed:true}};
@@ -1133,8 +1148,12 @@ export async function workspaceStage({prompt,role,mode,files,normalBatch,invoke,
         if(start===0||(old?.digest===file.digest&&old.end===start))reads.set(file.path,{digest:file.digest,end,complete:end===file.content.length});
         else if(old?.digest!==file.digest)reads.delete(file.path);
         response={...file,content:file.content.slice(start,end),next:end<file.content.length?end:null};
+        const repeated=tracker?.read({path:file.path,digest:file.digest,start,end,complete:reads.get(file.path)?.complete===true});
+        if(repeated?.stop)throw new WorkspaceStageError('repeated-request',repeated.stop);
+        if(repeated?.refuse)throw new TrustedProjectFileError(repeated.refuse,{code:'repeated'});
+        if(repeated?.warning)response.repeated=repeated.warning;
         if(strictActions&&role==='reviewer'&&reads.get(file.path)?.complete)response.evidence={kind:'read',path:file.path,observed:true};
-        audit({action:'read',path:file.path,digest:file.digest,...(strictActions?{complete:reads.get(file.path)?.digest===file.digest&&reads.get(file.path)?.complete===true}:{})});
+        audit({action:'read',path:file.path,digest:file.digest,...(tracker?{offset:start,end}:{}),...(strictActions?{complete:reads.get(file.path)?.digest===file.digest&&reads.get(file.path)?.complete===true}:{})});
       }else if(op.action==='mkdir'&&writable&&fields(op,['action','path'])&&typeof op.path==='string'){
         if(!granted('mkdir'))throw Error();check();
         audit({action:'mkdir-requested',path:op.path});
@@ -1194,8 +1213,9 @@ export async function workspaceStage({prompt,role,mode,files,normalBatch,invoke,
         audit({action:'deleted',path:response.path,kind:response.entry,...(response.inventory?{inventory:response.inventory}:{})});
         reads.delete(op.path);inspections.delete(op.path);
       }else throw Error();
+      tracker?.other(op,response);
     }catch(error){
-      if(error instanceof AuditError)throw error;
+      if(error instanceof AuditError||tracker&&error instanceof WorkspaceStageError&&error.code==='repeated-request')throw error;
       if(mutationIntent){
         if(error instanceof TrustedProjectFileError&&error.mutationUncertain===false)throw new WorkspaceStageError('mutation-refused',error.message,{cause:error});
         throw new WorkspaceStageError('mutation-uncertain','移動・改名・削除の結果を確認できません。再送せず、操作記録を確認してください。',{cause:error});
@@ -1203,6 +1223,7 @@ export async function workspaceStage({prompt,role,mode,files,normalBatch,invoke,
       // Close the request only when the host knows that nothing was written.
       if(normalBatch&&pendingWrite&&error instanceof TrustedProjectFileError&&!error.mutationUncertain)audit({action:'write-refused',path:pendingWrite});
       const refusal=operationRefusal(error,recordRefusals);
+      if(typeof op.path==='string')tracker?.refused(String(op.action).slice(0,40),op.path.slice(0,512),refusal.code);
       response={error:refusal.message};
       // Keep refused requests in the attempt record. They grant no evidence.
       if(strictActions&&recordRefusals)audit({action:'refused',operation:typeof op.action==='string'?op.action.slice(0,40):'',
