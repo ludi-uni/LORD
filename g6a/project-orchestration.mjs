@@ -81,6 +81,7 @@ export function registerOrchestrationApi(app,service){
   route('post','/projects/:id/models',(c,b)=>service.setModels(c.req.param('id'),b));
   route('get','/runs',c=>service.listPage({offset:Number(c.req.query('offset')??0),query:''}));
   route('post','/runs/search',(_,body)=>service.listPage(body));
+  route('get','/overview',()=>service.overview());
   route('get','/projects/:id/runs',c=>service.list(c.req.param('id')));
   route('post','/projects/:id/runs',(c,b)=>service.prepare(c.req.param('id'),b));
   route('get','/runs/:id',c=>service.view(c.req.param('id')));
@@ -972,35 +973,61 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
     const chars=Array.from(typeof task==='string'?task.replace(/[\s\p{Cc}\u202a-\u202e\u2066-\u2069]+/gu,' ').trim():'');
     return {...run,taskPreview:chars.slice(0,64).join('')+(chars.length>64?'…':'')};
   }
-  function listPage(params){
-    const anchored=Object.hasOwn(params??{},'anchorRunId');
-    requireValue(exact(params,anchored?['offset','query','anchorRunId']:['offset','query'])&&Number.isSafeInteger(params.offset)&&params.offset>=0&&
-      typeof params.query==='string'&&params.query.length<=120&&(!anchored||typeof params.anchorRunId==='string'&&
-      Buffer.byteLength(params.anchorRunId)<=128&&params.anchorRunId.trim().length>0),'検索条件を確認してください。',400);
-    if(!prepared())return {runs:[],total:0,...(anchored?{resolvedOffset:0,anchorFound:false}:{})};
-    const pageSize=5,order='r.created desc,r.rowid desc';
-    const term=params.query.trim();
-    const source=`from orch_runs r join jobs j using(id) join orch_projects p on p.id=r.project`;
-    const where=term?` where instr(lower(json_extract(r.contract,'$.task')),lower(?))>0
-      or instr(lower(json_extract(p.data,'$.name')),lower(?))>0 or instr(lower(r.id),lower(?))>0`:'';
-    const values=term?[term,term,term]:[];
-    // A read snapshot keeps the page and its position together when another connection adds a run.
+  // A draft past its deadline can no longer be approved, so it is its own group.
+  const runGroups=Object.freeze({waiting:"j.state='draft' and j.due>:now",expired:"j.state='draft' and (j.due is null or j.due<=:now)",
+    running:"j.state in ('running','approved')",held:"j.state='held'",completed:"j.state='completed'"});
+  const runSource='from orch_runs r join jobs j using(id) join orch_projects p on p.id=r.project',runOrder='r.created desc,r.rowid desc';
+  function runCounts(where,values){
+    const parts=Object.entries(runGroups).map(([name,test])=>'coalesce(sum('+test+'),0) as '+name).join(',');
+    return {...c.q('select count(*) as total,'+parts+' '+runSource+where,{...values,now:Date.now()})};
+  }
+  // A leased run's deadline moves to the moment it stopped, or was withdrawn if that came first.
+  // Older runs have no such record.
+  const endedAt=`case when j.state in ('held','completed') and json_type(r.contract,'$.executionLeaseMs') is not null and j.due>=j.approvedAt and j.due<:now then j.due end`;
+  const runRows=(where,values,limit,offset=0,order=runOrder)=>previewRuns(all(`select r.id,r.project as projectId,json_extract(p.data,'$.name') as projectName,
+    r.created as createdAt,j.state,j.due,${endedAt} as endedAt,j.state='held' and j.approval is null and r.reason=:revoked as revoked,json_extract(r.contract,'$.task') as task
+    ${runSource}${where} order by ${order} limit :limit offset :offset`,{...values,now:Date.now()+1,revoked:revokedReason,limit,offset})
+    .map(({endedAt,revoked,...row})=>({...row,...(endedAt===null?{}:{endedAt}),...(revoked?{revoked:true}:{})})));
+  function snapshot(read){
+    // Keep pages, positions and counts together when another connection adds a run.
     c.db.exec('savepoint list_page');
-    try{
+    try{return read();}finally{c.db.exec('release list_page');}
+  }
+  function listPage(params){
+    const has=key=>Object.hasOwn(params??{},key),anchored=has('anchorRunId'),grouped=has('state'),pageSize=has('limit')?params.limit:5;
+    requireValue(exact(params,['offset','query',...['anchorRunId','state','limit'].filter(has)])&&Number.isSafeInteger(params.offset)&&params.offset>=0&&
+      typeof params.query==='string'&&params.query.length<=120&&(!anchored||typeof params.anchorRunId==='string'&&
+      Buffer.byteLength(params.anchorRunId)<=128&&params.anchorRunId.trim().length>0)&&[5,20].includes(pageSize)&&
+      (!grouped||params.state===''||typeof params.state==='string'&&Object.hasOwn(runGroups,params.state)),'検索条件を確認してください。',400);
+    if(!prepared())return {runs:[],total:0,...(anchored?{resolvedOffset:0,anchorFound:false}:{}),...(grouped?{counts:null}:{})};
+    const term=params.query.trim(),tests=[],search={},values={};
+    if(term){
+      tests.push("(instr(lower(json_extract(r.contract,'$.task')),lower(:term))>0 or instr(lower(json_extract(p.data,'$.name')),lower(:term))>0 or instr(lower(r.id),lower(:term))>0)");
+      search.term=values.term=term;
+    }
+    const matching=tests.length?' where '+tests[0]:'';
+    if(grouped&&params.state){tests.push(runGroups[params.state]);if(runGroups[params.state].includes(':now'))values.now=Date.now();}
+    const where=tests.length?' where '+tests.join(' and '):'';
+    return snapshot(()=>{
       let total,offset=params.offset,anchorFound=false;
       if(anchored){
-        const stats=c.q(`select count(*) n,max(case when id=? then position end) as position
-          from (select r.id,row_number() over (order by ${order})-1 as position ${source}${where})`,params.anchorRunId,...values);
+        const stats=c.q(`select count(*) n,max(case when id=:anchor then position end) as position
+          from (select r.id,row_number() over (order by ${runOrder})-1 as position ${runSource}${where})`,{...values,anchor:params.anchorRunId});
         total=stats.n;
         anchorFound=stats.position!==null;
         const position=anchorFound?stats.position:Math.min(offset,Math.max(total-1,0));
         offset=Math.floor(position/pageSize)*pageSize;
-      }else total=c.q('select count(*) n '+source+where,...values).n;
-      const rows=all(`select r.id,r.project as projectId,json_extract(p.data,'$.name') as projectName,
-        r.created as createdAt,j.state,j.due,json_extract(r.contract,'$.task') as task
-        ${source}${where} order by ${order} limit ? offset ?`,...values,pageSize,offset);
-      return {runs:previewRuns(rows),total,...(anchored?{resolvedOffset:offset,anchorFound}:{})};
-    }finally{c.db.exec('release list_page');}
+      }else total=c.q('select count(*) n '+runSource+where,values).n;
+      return {runs:runRows(where,values,pageSize,offset),total,...(anchored?{resolvedOffset:offset,anchorFound}:{}),
+        ...(grouped?{counts:runCounts(matching,search)}:{})};
+    });
+  }
+  function overview(){
+    if(!prepared())return {counts:null,parallel:null,waiting:[],running:[],finished:[],projects:[]};
+    return snapshot(()=>({counts:runCounts('',{}),parallel:parallelStatus(),waiting:runRows(' where '+runGroups.waiting,{},5,0,'j.due,r.rowid'),running:runRows(' where '+runGroups.running,{},5),
+      finished:runRows(" where j.state in ('held','completed')",{},5,0,'coalesce('+endedAt+',r.created) desc,r.rowid desc'),
+      projects:all(`select p.id,json_extract(p.data,'$.name') as name from orch_projects p join orch_runs r on r.project=p.id
+        group by p.id order by max(r.created) desc,p.id limit 4`)}));
   }
   function view(id){
     const r=runRow(id),s=JSON.parse(r.contract),saved=all('select role,0 as iteration,output,a.state,a.proof,a.a as attempt from orch_stages t join attempts a on a.a=t.attempt where run=? union all select role,iteration,output,a.state,a.proof,a.a as attempt from orch_goal_iterations t join attempts a on a.a=t.attempt where run=?',id,id).sort((a,b)=>a.iteration-b.iteration||s.routes.findIndex(x=>x.role===a.role)-s.routes.findIndex(x=>x.role===b.role));
@@ -2292,5 +2319,5 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
     }});
     unsavedStops.clear();
   }
-  return {catalog,refreshModels,listFolders:path=>folders.list(path),cleanupOptions,registerConnection,registerProject,setFolder,setAccessDefaults,setRouting,setModels,setNormalPermission,parallelStatus,setParallelLimit,prepare,list,listPage,view,approve,revoke,restoreFile,recoverInterrupted};
+  return {catalog,refreshModels,listFolders:path=>folders.list(path),cleanupOptions,registerConnection,registerProject,setFolder,setAccessDefaults,setRouting,setModels,setNormalPermission,parallelStatus,setParallelLimit,prepare,list,listPage,overview,view,approve,revoke,restoreFile,recoverInterrupted};
 }

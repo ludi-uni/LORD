@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {focusPendingProjectRun,projectRunHref,readProjectRunRoute,matchesProjectRun} from './request-ui/project-run-route.mjs';
+import {focusReturnedRun,focusPendingProjectRun,projectRunHref,readProjectRunRoute,matchesProjectRun} from './request-ui/project-run-route.mjs';
 
 test('a project run link restores both record IDs and rejects ambiguous targets',()=>{
   const projectId='test-project',runId='orch-test';
@@ -28,6 +28,8 @@ test('list return context is bounded, bound to the exact run and survives a docu
   for(const broken of [{query:'q'.repeat(121)},{identity:'unknown'},{archived:1},{offset:-1},{projectRunOffset:Infinity}]){
     assert.equal(projectRunListOrigin({projectRunList:{href,view:{...view,...broken}}},href),null);
   }
+  assert.deepEqual(projectRunListOrigin({projectRunList:{href,view:{...view,runState:'held'}}},href).view.runState,'held');
+  assert.equal(projectRunListOrigin({projectRunList:{href,view:{...view,runState:'other'}}},href),null);
   assert.equal(projectRunListOrigin(null,href),null);
   assert.equal(projectRunListOrigin({projectRunList:{href:'#list',view}},'#list'),null);
 });
@@ -95,4 +97,16 @@ test('history allows for wrapped sticky tabs, but not static tabs, and restores 
   };
   open();height=62;open();position='static';open();
   assert.deepEqual(margins,['128px','68px','6px']);
+});
+
+test('returning home focuses the opened request unless the reader has moved on',()=>{
+  const run=(tag,scrollY,href='#b')=>{
+    const calls=[],body={tagName:'BODY'},links=['#a','#b'].map(value=>({getAttribute:()=>value,focus:options=>calls.push([value,options.preventScroll])}));
+    focusReturnedRun(href,{scrollY,document:{body,activeElement:tag==='BODY'?body:tag&&{tagName:tag},querySelectorAll:()=>links}});
+    return calls;
+  };
+  for(const tag of ['MAIN','BODY',null])assert.deepEqual(run(tag,0),[['#b',false]]);
+  assert.deepEqual(run('MAIN',400),[['#b',true]],'keep the reading position');
+  assert.deepEqual(run('A',0),[]);assert.deepEqual(run('BUTTON',0),[]);
+  assert.deepEqual(run('MAIN',0,'#gone'),[]);
 });

@@ -1,17 +1,15 @@
 import React,{useEffect,useLayoutEffect,useRef,useState} from 'react';
 import {projectRunHref} from './project-run-route.mjs';
-import {HeldStatus} from './delivery-status.jsx';
+import {RunRow} from './run-row.jsx';
+import {runGroups} from './run-groups.mjs';
 import {pollProjectRuns} from './project-session.mjs';
 import {validRunDeadline,watchRunDeadline} from './orchestration-status.mjs';
-import {draftDeadline} from './expiry-time.mjs';
-import {ExpiryCountdown} from './expiry-countdown.jsx';
 
-const pageSize=5;
-const states={draft:'承認待ち',running:'実行中',completed:'完了',held:'保留'};
+const pageSize=20;
 
-export function ProjectRunList({search='',offset=0,setOffset,refresh,returnHref,openRun}){
-  const scope=JSON.stringify([search,offset]);
-  const [result,setResult]=useState(null),[,tick]=useState(0);
+export function ProjectRunList({empty=null,search='',group='',setGroup,offset=0,setOffset,refresh,returnHref,openRun}){
+  const scope=JSON.stringify([search,offset,group]);
+  const [result,setResult]=useState(null),[,tick]=useState(0),counts=result?.counts;
   const list=useRef(null),active=useRef(null),pageFocus=useRef(false),returnFocus=useRef(!!returnHref);
   const anchor=useRef(returnHref?new URLSearchParams(returnHref.slice(1)).get('run'):null);
   const loadedScope=useRef(null),fallback=useRef(null),[missing,setMissing]=useState(false);
@@ -26,16 +24,15 @@ export function ProjectRunList({search='',offset=0,setOffset,refresh,returnHref,
       }
       const anchorRunId=anchor.current;
       try{
-        const options={signal,cache:'no-store',credentials:'same-origin',redirect:'error'};
-        if(search||anchorRunId)Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query:search,offset,...(anchorRunId?{anchorRunId}:{})})});
-        const res=await fetch(search||anchorRunId?'/api/orchestration/runs/search':'/api/orchestration/runs?offset='+offset,options);
+        const res=await fetch('/api/orchestration/runs/search',{signal,cache:'no-store',credentials:'same-origin',redirect:'error',method:'POST',
+          headers:{'Content-Type':'application/json'},body:JSON.stringify({query:search,offset,state:group,limit:pageSize,...(anchorRunId?{anchorRunId}:{})})});
         if(!res.ok)throw Error(String(res.status));
         const page=await res.json();
         if(!Array.isArray(page.runs)||!Number.isSafeInteger(page.total)||page.total<0)throw Error('invalid response');
         if(!current())return false;
         if(anchorRunId){
           if(typeof page.anchorFound!=='boolean'||!Number.isSafeInteger(page.resolvedOffset)||page.resolvedOffset<0)throw Error('invalid response');
-          const nextScope=JSON.stringify([search,page.resolvedOffset]);
+          const nextScope=JSON.stringify([search,page.resolvedOffset,group]);
           anchor.current=null;
           setMissing(!page.anchorFound||!page.runs.some(run=>projectRunHref(run.projectId,run.id)===returnHref));
           setResult({...page,scope:nextScope});
@@ -74,21 +71,15 @@ export function ProjectRunList({search='',offset=0,setOffset,refresh,returnHref,
       if(target){returnFocus.current=false;target.focus();}
     }else if(pageFocus.current&&links.length){pageFocus.current=false;links[0].focus();}
   },[data,returnHref]);
-  if(!returnHref&&(data?.error==='unavailable'||(data?.total===0&&!search)))return null;
+  if(!returnHref&&(data?.error==='unavailable'||(data?.total===0&&!search&&!group)))return data.error?null:empty;
   const changePage=next=>{setMissing(false);pageFocus.current=true;setOffset(next);};
-  return <section className="panel project-run-list" aria-label="プロジェクト実行" ref={list}>
-    <h2>プロジェクト実行{data?.total>0&&<> <small className="view-total">{data.total}件</small></>}</h2>
+  return <section className="panel project-run-list" aria-label="プロジェクトの依頼" ref={list}>
+    <div className="group-filter" role="group" aria-label="状態で絞り込む">{[['','すべて'],...runGroups].map(([id,label])=><button type="button" key={id} aria-pressed={group===id} onClick={()=>{setMissing(false);setGroup(id);}}>{label}{counts&&<span className="group-count"> {id?counts[id]:counts.total}</span>}</button>)}</div>
     {missing&&<p ref={fallback} tabIndex={-1} role="status">元の実行は現在の一覧に見つかりません。</p>}
-    {!data?<p role="status">読み込み中…</p>:data.error?<p ref={fallback} tabIndex={-1} role="status">プロジェクト実行を取得できませんでした。 <button onClick={()=>{returnFocus.current=!!anchor.current;active.current?.poll.request(false);}}>再取得</button></p>:<>
-      {!data.runs.length&&<p>一致するプロジェクト実行はありません。</p>}
-      {data.runs.map(run=>{
-        const deadline=draftDeadline(run.state,run.due,now);
-        return <div className="line" key={run.id}>
-          <a onClick={openRun} href={projectRunHref(run.projectId,run.id)}>{run.taskPreview||'実行 '+run.id.slice(-10)}</a>
-          <div className="muted">{run.projectName} ／ {run.state==='held'?<HeldStatus run={run}/>:<strong>{deadline?.label??states[run.state]??'状態未記録'}</strong>}{deadline?.showCountdown&&<ExpiryCountdown due={run.due}/>} ／ {new Date(run.createdAt).toLocaleString('ja-JP')}</div>
-        </div>;
-      })}
-      {data.total>pageSize&&<div className="pager" aria-label="プロジェクト実行のページ送り">
+    {!data?<p role="status">読み込み中…</p>:data.error?<p ref={fallback} tabIndex={-1} role="status">依頼を取得できませんでした。 <button onClick={()=>{returnFocus.current=!!anchor.current;active.current?.poll.request(false);}}>再取得</button></p>:<>
+      {!data.runs.length&&<p>{search?'条件に一致する依頼はありません。':'この状態の依頼はありません。'}</p>}
+      {data.runs.length>0&&<ul className="run-rows">{data.runs.map(run=><RunRow key={run.id} run={run} onOpen={openRun}/>)}</ul>}
+      {data.total>pageSize&&<div className="pager" aria-label="依頼のページ送り">
         <button disabled={offset===0} onClick={()=>changePage(Math.max(0,offset-pageSize))}>前のページ</button>
         <span>{offset+1}–{offset+data.runs.length} / {data.total}件</span>
         <button disabled={offset+pageSize>=data.total} onClick={()=>changePage(offset+pageSize)}>次のページ</button>

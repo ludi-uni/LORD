@@ -1,4 +1,5 @@
 import {recordId} from './client.mjs';
+import {runGroups} from './run-groups.mjs';
 
 export const projectRunHref=(projectId,runId)=>'#'+new URLSearchParams({project:projectId,run:runId});
 
@@ -29,15 +30,22 @@ export function focusPendingProjectRun(pending,runId,heading,panel,win=window){
   finally{panel.style.scrollMarginTop=previous;}
 }
 
+// The home rows arrive after the page. Keep a focus or scroll made meanwhile.
+export function focusReturnedRun(href,win=window){
+  const {activeElement:at,body}=win.document;
+  if(at&&at!==body&&at.tagName!=='MAIN')return;
+  Array.from(win.document.querySelectorAll('.home-runs a[href]')).find(a=>a.getAttribute('href')===href)?.focus({preventScroll:win.scrollY>0});
+}
+
 export function projectRunListOrigin(state,hash){
   const origin=state?.projectRunList;
   if(typeof origin?.href!=='string'||!origin.href.startsWith('#')||(hash!=='#list'&&hash!==origin.href))return null;
   const run=readProjectRunRoute(new URLSearchParams(origin.href.slice(1)));
   if(!run?.runId||origin.href!==projectRunHref(run.projectId,run.runId)||!origin.view)return null;
-  const {query,identity,archived,offset,projectRunOffset=0}=origin.view;
+  const {query,identity,archived,offset,projectRunOffset=0,runState=''}=origin.view;
   if(typeof query!=='string'||query.length>120||!['','derived','explicit','single'].includes(identity)||typeof archived!=='boolean'||
-    ![offset,projectRunOffset].every(value=>Number.isSafeInteger(value)&&value>=0))return null;
-  return {href:origin.href,view:{query,identity,archived,offset,projectRunOffset}};
+    ![offset,projectRunOffset].every(value=>Number.isSafeInteger(value)&&value>=0)||runState!==''&&!runGroups.some(([id])=>id===runState))return null;
+  return {href:origin.href,view:{query,identity,archived,offset,projectRunOffset,...(runState?{runState}:{})}};
 }
 
 export function openProjectRunFromList(event,view,win=window){

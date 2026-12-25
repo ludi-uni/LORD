@@ -15,6 +15,7 @@ import {RetainedCaseEditor,RetainedExamplesSummary,retainedExamples} from './ret
 import {ProjectRunList} from './project-run-list.jsx';
 import {detailComposer,openSystemFromSpec,systemSpecOrigin} from './detail-route.mjs';
 import {readProjectRunRoute,projectRunListOrigin,openProjectRunFromList} from './project-run-route.mjs';
+import {ProjectHome} from './project-home.jsx';
 import {ProjectOrchestration,ParallelSettings,ProjectControls} from './project-orchestration.jsx';
 import {DeliveryTotal,StatusBadge} from './delivery-status.jsx';
 import {WindowsSettings} from './windows-settings.jsx';
@@ -344,6 +345,20 @@ function focusNewConsult(){
   input?.focus({preventScroll:true});
   input?.scrollIntoView({block:'center'});
 }
+// Records of the closed consultation flow stay reachable, but no longer lead the page.
+// A condition reported by the system is named here even while the rest is folded.
+function OlderRecords({refresh,system,shown,show,children}){
+  const a=useResource('attention?limit=3&offset=0','attention',refresh),total=a.data?.total;
+  const causes=[...new Set((system?.blockReasons??[]).map(item=>reason[item.reason]??'システムの状態を確認してください。'))];
+  return <section className="older-records">
+    {causes.length>0&&<div className="muted"><p>システムの確認事項</p><ul>{causes.map(text=><li key={text}>{text}</li>)}</ul></div>}
+    {a.error&&<p className="notice" role="status">以前の方式の確認事項を取得できませんでした。「再取得」で確認してください。</p>}
+    <details className="panel" open={shown} onToggle={event=>{if(event.target===event.currentTarget)show(event.currentTarget.open);}}>
+      <summary>以前の方式の記録と詳細{total>0&&<strong>　{total}件</strong>}</summary>
+      {shown&&children}
+    </details>
+  </section>;
+}
 function Home({refresh,reload,resume,resumeState,busy,open,startPanel,connections,setup,legacyClosed}) {
   const a=useResource('attention?limit=3&offset=0','attention',refresh);
   const initialLayout=useRef(true);
@@ -355,9 +370,9 @@ function Home({refresh,reload,resume,resumeState,busy,open,startPanel,connection
   },[a.data,a.error]);
   const changeToken=resumeState.previousToken;
   const c=useResource(changeToken?`changes?since=${changeToken}`:null,'changes',refresh),[allChanges,AC]=useState(false);
-  return <><div className="hero home-heading"><h1>ホーム</h1>
-    <button type="button" onClick={focusNewConsult}>{legacyClosed?'下書きへ':'相談欄へ'}</button>
-  </div>
+  return <>{!legacyClosed&&<div className="hero home-heading"><h1>ホーム</h1>
+    <button type="button" onClick={focusNewConsult}>相談欄へ</button>
+  </div>}
   <div className="home-work">
     <Load result={a} retry={reload}>{d=>{const attention=d.attention??[],counts=d.viewCounts??{},countFor=key=>Number.isSafeInteger(counts[key])?counts[key]:null;
       return <><nav className="attention-summary" aria-label="要対応の分類">{attentionViewKeys.map(key=><a key={key} href={'#'+key} data-view={key}><span>{attentionViews[key]}</span><strong>{countFor(key)===null?'—':`${countFor(key)}件`}</strong></a>)}</nav>
@@ -383,11 +398,11 @@ function usePageFocus(scope,offset,result,selector) {
   },[scope,offset,result.data,result.error,selector]);
   return next=>{pending.current={scope,offset:next};};
 }
-function AttentionPage({view,refresh,reload,open,offset,setOffset,returnHref}) {
+function AttentionPage({legacyClosed,showGroup,view,refresh,reload,open,offset,setOffset,returnHref}) {
   const limit=8,a=useResource(`attention?view=${view}&limit=${limit}&offset=${offset}`,'attention',refresh);
   useReturnFocus(returnHref,a.data);
   const focusPage=usePageFocus(view,offset,a,'main .attention-row .attention-primary');
-  return <><div className="hero"><h1>{attentionViews[view]} {a.data?.viewCounts&&<small className="view-total">{a.data.total}件</small>}</h1></div><Load result={a} retry={reload}>{d=>{const rows=d.attention??[],ready=!!d.viewCounts;return <section className="panel attention-list" data-view={view}>{!ready?<p role="status">分類情報を読み込めません。ホームから全体を確認してください。</p>:!rows.length?<p>この分類に表示する記録はありません。</p>:rows.map((x,i)=><AttentionRow item={x} open={open} view={view} key={JSON.stringify([x.stateKey,x.category,x.target,i])}/>)}{ready&&<Pager value={d} offset={offset} set={next=>{focusPage(next);setOffset(next);}} limit={limit}/>}</section>;}}</Load></>;
+  return <><div className="hero"><h1>{legacyClosed?'以前の方式：':''}{attentionViews[view]} {a.data?.viewCounts&&<small className="view-total">{a.data.total}件</small>}</h1></div>{legacyClosed&&<p className="notice" role="note">受付を終了した以前の方式の記録です。いまの依頼は含みません。 <button type="button" onClick={()=>showGroup({held:'held',decisions:'waiting',deliveries:'completed',errors:'held'}[view]??'')}>いまの依頼を見る</button></p>}<Load result={a} retry={reload}>{d=>{const rows=d.attention??[],ready=!!d.viewCounts;return <section className="panel attention-list" data-view={view}>{!ready?<p role="status">分類情報を読み込めません。ホームから全体を確認してください。</p>:!rows.length?<p>この分類に表示する記録はありません。</p>:rows.map((x,i)=><AttentionRow item={x} open={open} view={view} key={JSON.stringify([x.stateKey,x.category,x.target,i])}/>)}{ready&&<Pager value={d} offset={offset} set={next=>{focusPage(next);setOffset(next);}} limit={limit}/>}</section>;}}</Load></>;
 }
 function LocalDrafts({drafts,draftStore,refresh,reload,busy,onResume,returnDialog}) {
   const [expanded,expand]=useState(!!returnDialog),[pending,setPending]=useState(null),[error,setError]=useState(false);
@@ -437,13 +452,15 @@ function LocalDrafts({drafts,draftStore,refresh,reload,busy,onResume,returnDialo
     </>}
   </details>;
 }
-function List({refresh,reload,act,busy,view,setView,returnHref,projectReturn,clearProjectReturn,createPanel,draftPanel,workspace}) {
+function List({legacyClosed,refresh,reload,act,busy,view,setView,returnHref,projectReturn,clearProjectReturn,createPanel,draftPanel,workspace}) {
   const {offset,query:search,identity:filter,archived}=view,limit=8;
   const [typed,S]=useState(search),[name,N]=useState(null),[notice,M]=useState(null),[pageShift,P]=useState(false);
   const searchInput=useRef(null),identityFilter=useRef(null),listNotice=useRef(null),renameInput=useRef(null),pendingRenameFocus=useRef(null);
   const filtering=!!(search||filter),a=useResource(filtering?'requests/search':`requests?limit=${limit}&offset=${offset}&archived=${archived?1:0}`,'requests',refresh,
     filtering?{query:search,identity:filter,archived,limit,offset}:null);
   useReturnFocus(returnHref?.startsWith('#request=')?returnHref:null,a.data);
+  // The closed flow has no new requests. Show its part only when there is something in it.
+  const quiet=legacyClosed&&!archived&&!filter&&(!a.data||a.data.total===0)&&!a.error;
   const focusPage=usePageFocus(JSON.stringify([archived,search,filter]),offset,a,'main article.panel.compact a');
   useEffect(()=>{const data=a.data;if(!data||data.requests.length||offset===0)return;const validOffset=data.total?Math.floor((data.total-1)/limit)*limit:0;
     if(validOffset===offset)return;
@@ -459,17 +476,17 @@ function List({refresh,reload,act,busy,view,setView,returnHref,projectReturn,cle
   return <><header className="list-header"><h1>{archived?'アーカイブ済みの依頼':'依頼一覧'}</h1>{createPanel}</header>
     {draftPanel}
     <form className="filters request-filters" role="search" onSubmit={e=>{e.preventDefault();update({query:typed.trim()});}}>
-    <div className="request-search-control"><label>依頼を検索<input ref={searchInput} type="search" value={typed} maxLength={120} onChange={e=>{S(e.target.value);N(null);}} placeholder="依頼名・目的・依頼ID"/></label><button type="submit">検索</button></div><label>通常の依頼の識別方法<select ref={identityFilter} value={filter} onChange={e=>update({identity:e.target.value,query:typed.trim()})}><option value="">すべて</option>{Object.entries(identity).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>
+    <div className="request-search-control"><label>依頼を検索<input ref={searchInput} type="search" value={typed} maxLength={120} onChange={e=>{S(e.target.value);N(null);}} placeholder={legacyClosed?'依頼の文・プロジェクト名・ID':'依頼名・目的・依頼ID'}/></label><button type="submit">検索</button></div>{!quiet&&<label>{legacyClosed?'以前の依頼の識別方法':'通常の依頼の識別方法'}<select ref={identityFilter} value={filter} onChange={e=>update({identity:e.target.value,query:typed.trim()})}><option value="">すべて</option>{Object.entries(identity).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>}
     {(filtering||typed)&&<button type="button" onClick={()=>{S('');searchInput.current?.focus();update({query:'',identity:''});}}>条件をクリア</button>}
-    {(archived||a.data?.management)&&<button type="button" disabled={busy} onClick={()=>update({archived:!archived,query:typed.trim()})}>{archived?'通常の依頼を表示':'アーカイブ済みを表示'}</button>}</form>
+    {(archived||a.data?.management)&&<button type="button" className={quiet?'text-link':undefined} disabled={busy} onClick={()=>update({archived:!archived,query:typed.trim()})}>{archived?(legacyClosed?'依頼一覧に戻る':'通常の依頼を表示'):legacyClosed?'以前の依頼のアーカイブを表示':'アーカイブ済みを表示'}</button>}</form>
     {notice&&<p ref={listNotice} tabIndex={-1} className="notice" role="status">「{notice.title}」 ({notice.id.slice(-10)}) を{notice.action==='archive'?'アーカイブしました。アーカイブ済みの一覧から戻せます。':notice.action==='restore'?'アーカイブから戻しました。':'変更しました。'}</p>}{pageShift&&<p className="notice" role="status">表示できる最後のページへ移動しました。</p>}
     {!archived&&filter&&<p className="muted">識別方法で絞り込んでいる間は、通常の依頼だけを表示します。 <button type="button" onClick={()=>{update({identity:''});identityFilter.current?.focus();}}>プロジェクトの依頼を再表示</button></p>}
-    {!archived&&!filter&&<ProjectRunList key={projectReturn?.href??''} search={search} refresh={refresh} returnHref={projectReturn?.href} openRun={event=>openProjectRunFromList(event,view)} offset={view.projectRunOffset??0} setOffset={offset=>setView(prev=>({...prev,projectRunOffset:offset}))}/>}
-    <h2>{archived?'アーカイブ済みの通常の依頼':'通常の依頼'} {!filtering&&a.data&&<small className="view-total">{a.data.total}件</small>}</h2>
-    <Load result={a} retry={reload}>{d=>{const rows=d.requests,canOrganize=rows.some(r=>r.canOrganize===true);return <>{filtering&&<p role="status">{search&&<>「{search}」の</>}検索結果 <strong>{d.total}件</strong></p>}{canOrganize&&<p className="muted">アーカイブしても作業や承認は続きます。必要になれば、アーカイブ済みの一覧から戻せます。</p>}
-    {!rows.length&&<p className="empty-list" role="status">{filtering?archived?'条件に一致するアーカイブ済みの依頼はありません。検索条件を変えるか、条件をクリアしてください。':'条件に一致する通常の依頼はありません。検索条件を変えるか、条件をクリアしてください。':archived?'アーカイブ済みの依頼はありません。上の「通常の依頼を表示」で一覧に戻れます。':'通常の依頼はまだありません。上の「新しい相談を始める」から相談を作成できます。'}</p>}{rows.map(r=><article key={r.id} className="panel compact request-list-item"><a className="request-title" data-request={r.id} href={viewHref(r.id,workspace?requestStep(r)?.tab:0)}>{r.title??'名称未記録の依頼'}</a><p><RequestStatus stateKey={r.state.key}/> · {identity[r.identity]} · {r.id.slice(-10)} {r.relationKinds?.map(k=>` · ${relation[k]??k}`)}</p>
+    {!archived&&!filter&&<ProjectRunList empty={legacyClosed?<p className="panel">依頼はまだありません。上の「新しく依頼する」から作成できます。</p>:null} key={projectReturn?.href??''} search={search} refresh={refresh} returnHref={projectReturn?.href} openRun={event=>openProjectRunFromList(event,view)} group={view.runState??''} setGroup={runState=>setView(prev=>({...prev,runState,projectRunOffset:0}))} offset={view.projectRunOffset??0} setOffset={offset=>setView(prev=>({...prev,projectRunOffset:offset}))}/>}
+    {!quiet&&<h2>{archived?(legacyClosed?'アーカイブ済みの以前の依頼':'アーカイブ済みの通常の依頼'):legacyClosed?'以前の方式の依頼':'通常の依頼'} {!filtering&&a.data&&<small className="view-total">{a.data.total}件</small>}</h2>}
+    {!quiet&&<Load result={a} retry={reload}>{d=>{const rows=d.requests,canOrganize=rows.some(r=>r.canOrganize===true);return <>{filtering&&<p role="status">{search&&<>「{search}」の</>}検索結果 <strong>{d.total}件</strong></p>}{canOrganize&&<p className="muted">アーカイブしても作業や承認は続きます。必要になれば、アーカイブ済みの一覧から戻せます。</p>}
+    {!rows.length&&<p className="empty-list" role="status">{filtering?archived?'条件に一致するアーカイブ済みの依頼はありません。検索条件を変えるか、条件をクリアしてください。':'条件に一致する通常の依頼はありません。検索条件を変えるか、条件をクリアしてください。':archived?'アーカイブ済みの依頼はありません。上の「'+(legacyClosed?'依頼一覧に戻る':'通常の依頼を表示')+'」で一覧に戻れます。':'通常の依頼はまだありません。上の「新しい相談を始める」から相談を作成できます。'}</p>}{rows.map(r=><article key={r.id} className="panel compact request-list-item"><a className="request-title" data-request={r.id} href={viewHref(r.id,workspace?requestStep(r)?.tab:0)}>{r.title??'名称未記録の依頼'}</a><p><RequestStatus stateKey={r.state.key}/> · {identity[r.identity]} · {r.id.slice(-10)} {r.relationKinds?.map(k=>` · ${relation[k]??k}`)}</p>
     {r.canOrganize===true&&<><button disabled={busy} onClick={()=>manage({action:archived?'restore':'archive',id:r.id},{action:archived?'restore':'archive',title:r.title??'名称未記録の依頼',id:r.id})}>{archived?'アーカイブから戻す':'アーカイブする'}</button>{name?.id===r.id?<form onSubmit={e=>{e.preventDefault();if(!busy&&name.title.trim())manage({action:'rename',id:r.id,title:name.title.trim()},{action:'rename',title:name.title.trim(),id:r.id},()=>{N(null);restoreRenameFocus(r.id);});}}><label>依頼名<input ref={renameInput} readOnly={busy} value={name.title} maxLength={120} onChange={e=>N({id:r.id,title:e.target.value})} onKeyDown={e=>{if(e.key==='Escape'&&!busy&&!e.nativeEvent.isComposing&&e.nativeEvent.keyCode!==229){e.preventDefault();cancelRename();}}}/></label><button disabled={busy||!name.title.trim()}>保存</button> <button type="button" disabled={busy} onClick={cancelRename}>キャンセル</button></form>:<button type="button" data-rename-id={r.id} disabled={busy} onClick={()=>N({id:r.id,title:r.title??''})}>名前を変更</button>}</>}
-    </article>)}<Pager value={d} offset={offset} limit={limit} set={next=>{focusPage(next);update({offset:next});}}/></>;}}</Load></>;
+    </article>)}<Pager value={d} offset={offset} limit={limit} set={next=>{focusPage(next);update({offset:next});}}/></>;}}</Load>}</>;
 }function recordsFor(plan) {
   const rows=[...plan.records,...plan.runs.flatMap(r=>r.observations??[])].sort((a,b)=>a.seq-b.seq);
   return rows.length?rows:plan.observations.filter(x=>['start','verification','measurement'].includes(x.kind)).map(x=>({...x,kind:{start:'launch-requested',verification:'verification-result',measurement:'role-ended'}[x.kind],observedAt:x.recordedAt}));
@@ -824,7 +841,8 @@ function App(){
     const route=readRoute(),dialog=draftOrigin(route);
     return dialog?{page:'list',request:route.id,dialog}:null;
   }),[returnFocus,setReturnFocus]=useState(null);
-  const [route,R]=useState(readRoute),[refresh,G]=useState(0),[sheet,H]=useState(null),[code,C]=useState(''),[busy,B]=useState(false),[error,E]=useState(null),[resumeState,RS]=useState({kind:'idle'}),[creation,CC]=useState(null);
+  const homeRun=useRef(null),[homeReturn,setHomeReturn]=useState(null);
+  const [fromHome,setFromHome]=useState(false),[route,R]=useState(readRoute),[refresh,G]=useState(0),[sheet,H]=useState(null),[code,C]=useState(''),[busy,B]=useState(false),[error,E]=useState(null),[resumeState,RS]=useState({kind:'idle'}),[creation,CC]=useState(null);
   const [draftStore]=useState(()=>createDraftStore());
   const [projectSession]=useState(createProjectSession),[attempts]=useState(()=>approvalAttempts());
   useEffect(()=>{attempts.migrate();},[attempts]);
@@ -861,7 +879,10 @@ function App(){
     const stored=projectRunListOrigin(history.state,next.page==='list'?'#list':location.hash);
     if(next.runId){
       detailOrigin.current=stored;
+      const opened=!stored&&(old==='home'||old==='');
+      setFromHome(opened);homeRun.current=opened?location.hash:null;
     }else{
+      setHomeReturn(next.page==='home'&&homeRun.current==='#'+old?homeRun.current:null);homeRun.current=null;
       const origin=next.page==='list'?(stored??(detailOrigin.current?.href==='#'+old?detailOrigin.current:null)):null;
       if(origin)setListView(origin.view);
       setProjectReturn(origin);
@@ -871,8 +892,12 @@ function App(){
     routeRef.current=location.hash;R(next);H(null);E(null);
   };window.addEventListener('hashchange',hash);return()=>window.removeEventListener('hashchange',hash);},[]);
   const previousPage=useRef(null),resumeHome=useRef(false);
+  const legacyClosed=!!system.data?.system.legacyConsultationClosedAt,[olderShown,showOlder]=useState(false),oldDraft=!!(drafts.new||recovered?.new),keepDraft=useRef(false);
+  if(oldDraft)keepDraft.current=true;
+  const showGroup=runState=>{setListView({offset:0,query:'',identity:'',archived:false,runState,projectRunOffset:0});location.hash='list';};
+  const openOldDraft=()=>{showOlder(true);requestAnimationFrame(()=>requestAnimationFrame(focusNewConsult));};
   function resumeDraft(dialog,request){
-    if(dialog==='new'){resumeHome.current=true;location.hash='home';return;}
+    if(dialog==='new'){resumeHome.current=true;showOlder(true);location.hash='home';return;}
     // Keep the dialog selection across reloads without putting draft text in history or URLs.
     const oldURL=location.href;
     history.pushState({localDraft:{dialog,request}},'',viewHref(request));
@@ -943,17 +968,20 @@ function App(){
   },'記録結果を確認できませんでした。同じボタンでもう一度確認できます。');
   const open=(kind,id)=>{if(recordId(id))H({kind,id});};
   return <div className="app"><header className="top"><a className="brand" href="#home">LORD</a><span>依頼デスク</span><div className="right"><button onClick={reloadExplicitly}>再取得</button></div></header>
-    <nav className="rail" aria-label="主な画面">{[['home','ホーム'],['list','依頼一覧'],['projects','プロジェクト'],...attentionViewKeys.map(key=>[key,attentionViews[key]]),['system','システム']].map(([page,label])=><a key={page} href={'#'+page} data-view={attentionViewKeys.includes(page)?page:undefined} aria-current={route.page===page?'page':undefined}>{attentionViewGlyph[page]&&<span aria-hidden="true">{attentionViewGlyph[page]}</span>}{label}</a>)}</nav>
+    <nav className="rail" aria-label="主な画面">{[['home','ホーム'],['list','依頼一覧'],['projects','プロジェクト'],...(system.data&&!system.data.system.legacyConsultationClosedAt?attentionViewKeys.map(key=>[key,attentionViews[key]]):[]),['system','システム']].map(([page,label])=><a key={page} href={'#'+page} data-view={attentionViewKeys.includes(page)?page:undefined} aria-current={route.page===page?'page':undefined}>{attentionViewGlyph[page]&&<span aria-hidden="true">{attentionViewGlyph[page]}</span>}{label}</a>)}</nav>
     <main ref={main} tabIndex={-1} id="main">
     {system.error?.auth==='pairing-required'?<form className="panel" onSubmit={e=>{e.preventDefault();void pair(code);}}><h1>このブラウザーをLORDに接続</h1>{busy?<p role="status">接続しています…</p>:<><p>LORDを起動したウィンドウに表示された一回限りのコードを入力してください。コード付きの起動リンクから開いた場合は自動で接続を確認します。</p><p className="muted">保存済みの下書きは、同じブラウザーで接続し直した後も開けます。</p></>}<label>一回限りのコード<input type="password" autoComplete="off" value={code} onChange={e=>C(e.target.value)}/></label><button className="primary" disabled={busy||!code}>接続する</button></form>:system.error?.auth==='access-required'?<section className="panel"><h1>所有者の認証を確認できません</h1><p>Cloudflare Access のログイン状態を確認するため、この公開URLを開き直してください。送信や承認は再実行しません。</p><ReopenPage keepTab={unsaved} retry={reload}/></section>:!ready?<Load result={system} retry={reload} entry keepTab={unsaved}>{()=>null}</Load>:<>
       {caps===undefined&&<div className="notice" role="status"><p>相談の受付・接続状況を読み込めませんでした。</p><button type="button" onClick={reload}>受付状況を再確認</button></div>}
 
       <Boundary key={route.page+':'+(route.id??'')} label="依頼デスク">
       {route.page==='detail'&&originList?.request===route.id&&<a className="return-list" href={'#'+originList.page}>‹ {attentionViews[originList.page]??'依頼一覧'}に戻る</a>}
-      {route.page==='home'&&<Home legacyClosed={!!system.data?.system.legacyConsultationClosedAt} {...{refresh,reload,open,busy,resumeState}} connections={caps?.connections} setup={caps?.connectionSetup} startPanel={<StartConsult legacyClosed={!!system.data?.system.legacyConsultationClosedAt} persisted={persisted.new===true} draft={drafts.new??''} setDraft={v=>setDraft('new',v)} start={()=>begin((drafts.new??'').trim())} busy={busy} creationPending={!!creation} canCreate={caps?.dialogCanCreate} ready={!caps?null:!caps.connections||caps.connections.consultation.state==='ready'} editor={editors.new??'pending'} takeOver={()=>draftStore.takeOver('new')} retryEditor={()=>draftStore.retryEditor('new')} recovered={recovered?.new} dismissRecovery={()=>draftStore.dismissRecovery('new')}/>} resume={capture}/>}
-      {attentionViewKeys.includes(route.page)&&<AttentionPage view={route.page} offset={categoryOffsets[route.page]??0} setOffset={v=>setCategoryOffsets(prev=>({...prev,[route.page]:v}))} returnHref={returnFocus===originList?.request&&route.page===originList?.page?originList.href:null} {...{refresh,reload,open}}/>}
-      {route.page==='list'&&<List workspace={caps?.workspaceRequest} draftPanel={<LocalDrafts {...{drafts,draftStore,refresh,reload,busy}} onResume={resumeDraft} returnDialog={returnFocus===originList?.request?originList.dialog:null}/>} createPanel={system.data?.system.legacyConsultationClosedAt?<div className="create"><a className="button primary" href="#projects">プロジェクトから依頼する</a></div>:<div className="create">{caps?.consultationUnqualified&&<p role="status">環境の承認待ちです。相談を作成して入力欄に下書きできますが、まだCodexへ送信できません。</p>}<button className="primary" disabled={busy||!!creation||caps?.dialogCanCreate!==true} onClick={()=>begin('',null)}>新しい相談を始める</button>{caps?.dialogCanCreate===false&&<small>現在、新規相談の受付を確認できません。</small>}</div>} view={listView} setView={setListView} projectReturn={projectReturn} clearProjectReturn={()=>setProjectReturn(null)} returnHref={returnFocus===originList?.request&&originList?.page==='list'?originList.href:null} {...{refresh,reload,act,busy}}/>}
-      {route.page==='projects'&&<ProjectOrchestration key={route.runId?JSON.stringify([route.projectId,route.runId]):'projects'} targetProjectId={route.projectId} targetRunId={route.runId} session={projectSession} refresh={refresh} busy={busy} system={system.data?.system} explicitRefresh={explicitRefresh} refreshStatus={reloadExplicitly}/>}
+      {route.page==='home'&&(!system.data?.system.legacyConsultationClosedAt?<Home legacyClosed={!!system.data?.system.legacyConsultationClosedAt} {...{refresh,reload,open,busy,resumeState}} connections={caps?.connections} setup={caps?.connectionSetup} startPanel={<StartConsult legacyClosed={!!system.data?.system.legacyConsultationClosedAt} persisted={persisted.new===true} draft={drafts.new??''} setDraft={v=>setDraft('new',v)} start={()=>begin((drafts.new??'').trim())} busy={busy} creationPending={!!creation} canCreate={caps?.dialogCanCreate} ready={!caps?null:!caps.connections||caps.connections.consultation.state==='ready'} editor={editors.new??'pending'} takeOver={()=>draftStore.takeOver('new')} retryEditor={()=>draftStore.retryEditor('new')} recovered={recovered?.new} dismissRecovery={()=>draftStore.dismissRecovery('new')}/>} resume={capture}/>:
+        <ProjectHome returnHref={homeReturn} refresh={refresh} system={system.data.system} openProject={id=>{projectSession.projectId=id;location.hash='projects';}} showGroup={showGroup}
+          draftNotice={oldDraft&&!olderShown&&<p className="notice" role="status">{recovered?.new?'保存できなかった下書きがあります。':'以前ホームで書いた下書きが残っています。'} <button type="button" onClick={openOldDraft}>下書きを開く</button></p>}
+          older={<OlderRecords refresh={refresh} system={system.data.system} shown={olderShown} show={showOlder}><Home legacyClosed={!!system.data?.system.legacyConsultationClosedAt} {...{refresh,reload,open,busy,resumeState}} connections={caps?.connections} setup={caps?.connectionSetup} startPanel={keepDraft.current&&<StartConsult legacyClosed={!!system.data?.system.legacyConsultationClosedAt} persisted={persisted.new===true} draft={drafts.new??''} setDraft={v=>setDraft('new',v)} start={()=>begin((drafts.new??'').trim())} busy={busy} creationPending={!!creation} canCreate={caps?.dialogCanCreate} ready={!caps?null:!caps.connections||caps.connections.consultation.state==='ready'} editor={editors.new??'pending'} takeOver={()=>draftStore.takeOver('new')} retryEditor={()=>draftStore.retryEditor('new')} recovered={recovered?.new} dismissRecovery={()=>draftStore.dismissRecovery('new')}/>} resume={capture}/></OlderRecords>}/>)}
+      {attentionViewKeys.includes(route.page)&&<AttentionPage legacyClosed={legacyClosed} showGroup={showGroup} view={route.page} offset={categoryOffsets[route.page]??0} setOffset={v=>setCategoryOffsets(prev=>({...prev,[route.page]:v}))} returnHref={returnFocus===originList?.request&&route.page===originList?.page?originList.href:null} {...{refresh,reload,open}}/>}
+      {route.page==='list'&&<List legacyClosed={!!system.data?.system.legacyConsultationClosedAt} workspace={caps?.workspaceRequest} draftPanel={<LocalDrafts {...{drafts,draftStore,refresh,reload,busy}} onResume={resumeDraft} returnDialog={returnFocus===originList?.request?originList.dialog:null}/>} createPanel={system.data?.system.legacyConsultationClosedAt?<div className="create"><a className="button primary" href="#projects">新しく依頼する</a></div>:<div className="create">{caps?.consultationUnqualified&&<p role="status">環境の承認待ちです。相談を作成して入力欄に下書きできますが、まだCodexへ送信できません。</p>}<button className="primary" disabled={busy||!!creation||caps?.dialogCanCreate!==true} onClick={()=>begin('',null)}>新しい相談を始める</button>{caps?.dialogCanCreate===false&&<small>現在、新規相談の受付を確認できません。</small>}</div>} view={listView} setView={setListView} projectReturn={projectReturn} clearProjectReturn={()=>setProjectReturn(null)} returnHref={returnFocus===originList?.request&&originList?.page==='list'?originList.href:null} {...{refresh,reload,act,busy}}/>}
+      {route.page==='projects'&&<ProjectOrchestration fromHome={fromHome} key={route.runId?JSON.stringify([route.projectId,route.runId]):'projects'} targetProjectId={route.projectId} targetRunId={route.runId} session={projectSession} refresh={refresh} busy={busy} system={system.data?.system} explicitRefresh={explicitRefresh} refreshStatus={reloadExplicitly}/>}
       {route.page==='system'&&<>{systemOrigin&&<a className="return-list" href={systemOrigin}>‹ 依頼の仕様に戻る</a>}<System result={system} {...{reload,open,refresh}}/></>}
       {route.page==='invalid'&&<section className="panel"><h1>このURLを開けません</h1><a href="#list">依頼一覧に戻る</a></section>}
       {route.page==='detail'&&<Load result={detail} retry={reload}>{({request})=>{
