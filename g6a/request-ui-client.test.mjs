@@ -308,3 +308,12 @@ test('cleanup UI explains protected paths before approval and lets held runs rea
   assert.match(held,/依頼の再送には、新しい承認が必要です/);
   assert.match(source,/<HeldCleanupPathCheck projectId=\{projectId\} check=\{run\.cleanupPathCheck\}\/>/);
 });
+
+test('a run waiting for the owner points to the question, not to a cleanup policy',()=>{
+  const source=fs.readFileSync(new URL('./request-ui/project-orchestration.jsx',import.meta.url),'utf8');
+  const title=/run\.ownerQuestion\?'[^']*「([^」]+)」[^']*':/.exec(source)?.[1];
+  assert.ok(title);assert.ok(source.includes('<h3>'+title+'</h3>'),'the named section exists');
+  assert.doesNotMatch(source,/整理方針の判断/);
+  const next=fs.readFileSync(new URL('./request-ui/goal-outcome.mjs',import.meta.url),'utf8');
+  assert.ok(next.includes("run.ownerQuestion?'「"+title+'」'),'the next step names the same section');
+});

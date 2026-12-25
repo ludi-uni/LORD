@@ -40,6 +40,21 @@ function checkChain(file){
   }
   for(const dir of parents.reverse())directory(dir);
 }
+// Another program may hold a file for a moment, and Windows answers EBUSY. Only
+// this open is repeated: every check on the opened file still follows it.
+// After one file outlasted the waits, others fail at once for a second, so a scan
+// over many held files cannot stop the server for long.
+const openDelays=[5,10,20],openWait=new Int32Array(new SharedArrayBuffer(4));
+function openForRead(file,waits){
+  for(let i=0;;i++){
+    try{return openSync(file,'r');}
+    catch(error){
+      if(error?.code!=='EBUSY'||performance.now()-waits.gaveUp<1000)throw error;
+      if(i>=openDelays.length){waits.gaveUp=performance.now();throw error;}
+      Atomics.wait(openWait,0,0,openDelays[i]);
+    }
+  }
+}
 function readBytes(fd,size){
   const bytes=Buffer.alloc(Number(size));
   for(let pos=0;pos<bytes.length;){
@@ -67,6 +82,7 @@ export function trustedProjectFiles(rootAbsolute,relativeProject){
   // Windows may offer a second, short name for the same entry. The path rule only
   // sees what was typed, so the name on disk must be the one that was checked.
   // One answer for every alias-shaped name: it must not reveal what is behind it.
+  const openWaits={gaveUp:-Infinity};
   function requireOwnNames(parts){
     const refuse=()=>fail('短縮名などの別名は使用できません。一覧にある名前を指定してください。',{code:'alias'});
     let parent=project;
@@ -112,7 +128,7 @@ export function trustedProjectFiles(rootAbsolute,relativeProject){
   function read(relative){
     const file=resolve(relative),before=info(file);
     if(before.isSymbolicLink()||!before.isFile()||before.nlink!==1n||before.size>maxBytes)fail('このファイルは読み取れません。');
-    const fd=openSync(file,'r');
+    const fd=openForRead(file,openWaits);
     try{
       const s=fstatSync(fd,{bigint:true});
       if(!same(s,before)||s.size>maxBytes||s.nlink!==1n)fail('ファイルが変更されました。');

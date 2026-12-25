@@ -729,7 +729,7 @@ const goalStopReasons={
   'call-limit':'承認済みの担当呼び出し回数に達しました。',
   'iteration-limit':'承認済みの周回数に達しました。'
 };
-const visibleRunReason=run=>run.ownerQuestion?'次に進むため、整理方針の判断が必要です。':run.goalMode?(goalStopReasons[run.reason]??run.reason):run.reason;
+const visibleRunReason=run=>run.ownerQuestion?'次に進むため、所有者の判断が必要です。「決めてほしいこと」を確認してください。':run.goalMode?(goalStopReasons[run.reason]??run.reason):run.reason;
 
 function stageStateText(stage){
   if(stage.workerChanges?.pass===false)return '変更申告を照合できず保留';

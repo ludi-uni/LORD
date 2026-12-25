@@ -8,6 +8,7 @@ import {canonicalDigest} from './runner-profile.mjs';
 import {applyPlanPolicy,acceptedReportsNotice,beforePlanGuard,blockedCriteria,holdEarlyChanges,planAdjustedNotice,rememberReports,withPlanProblems,enforcePrerequisites,formalCriteriaContract,formalProgress,mutationGuard,protectedPathMentions} from './goal-plan-policy.mjs';
 import {explorationLimit,priorReadsNotice,roundCallLimit,workerCallsNotice} from './goal-progress.mjs';
 import {causeText,failureCause,stageFailureText} from './stage-failure.mjs';
+import {waitWhileBusy} from '../g2/core.mjs';
 import {unverifiableStopText} from './unverifiable-stop.mjs';
 import {codexObservation} from './codex-failure.mjs';
 import {beginDispatch,fundingStatus,spendingReasons,providerUsage,routeDrift,spendingView} from './project-spending.mjs';
@@ -211,17 +212,20 @@ export function migrateOrchestration(c){
   });
 }
 // A brief reader can block COMMIT after the work is done, and a received reply is
-// paid for. Retry that same COMMIT, never the callback. Single statements get the
+// paid for. Retry that same COMMIT, never the callback. A brief writer refuses
+// BEGIN and reads before any work, so those wait too. Single statements get the
 // same protection when no transaction is open.
 function savedThroughReaders(core){
   const saved=Object.create(core);
-  saved.tx=(fn,options)=>core.tx(fn,{...options,retryBusyCommit:true});
-  saved.u=(sql,...args)=>core.db.isTransaction?core.u(sql,...args):core.tx(()=>core.u(sql,...args),{retryBusyCommit:true});
+  const both={retryBusyCommit:true,retryBusyBegin:true};
+  saved.tx=(fn,options)=>core.tx(fn,{...options,...both});
+  saved.u=(sql,...args)=>core.db.isTransaction?core.u(sql,...args):core.tx(()=>core.u(sql,...args),both);
+  saved.q=(sql,...args)=>waitWhileBusy(core.db,()=>core.q(sql,...args));
   return saved;
 }
 export function projectOrchestration(c,connections,folders=projectFolders(process.env.LORD_PROJECTS_ROOT??(process.platform==='win32'?'D:/Develop':null)),workerDirectory=checkWorkerDirectory,normalWorkspaces={enable:enableNormalDevinWorkspace,status:normalDevinWorkspaceStatus,disable:disableNormalDevinWorkspace},acceptances=new Map(),capabilityMap=null){
   c=savedThroughReaders(c);
-  const all=(sql,...args)=>c.db.prepare(sql).all(...args);
+  const all=(sql,...args)=>waitWhileBusy(c.db,()=>c.db.prepare(sql).all(...args));
   const prepared=()=>!!c.q("select 1 from sqlite_schema where type='table' and name='orch_stages'");
   const writable=()=>requireValue(prepared(),'プロジェクト登録用DBを管理者が初期化してください。',503);
   const parallelLimit=()=>c.q('select limit_count from orch_parallel_settings where singleton=1')?.limit_count??1;
@@ -1384,7 +1388,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
           },{retryBusyCommit:true,commitStats});}
           catch(error){
             readProofFailure={phase,role:route.role,turn:receipt.turn,inputDigest:receipt.inputDigest,
-              code:error?.code==='ERR_SQLITE_ERROR'&&error.errcode===5?'busy':'failed',retries:commitStats.busyRetries??0,cause:failureCause(error)};
+              code:error?.code==='ERR_SQLITE_ERROR'&&error.errcode===5?'busy':'failed',retries:(commitStats.beginRetries??0)+(commitStats.busyRetries??0),cause:failureCause(error)};
             throw error;
           }};
           if(spec.acceptance?.calibrationRequired&&queueIndex===0){
@@ -2178,7 +2182,7 @@ export function projectOrchestration(c,connections,folders=projectFolders(proces
           '承認後に変更された項目：'+spendingStop.changes.join('、')+'。設定を確認してください。 '+message:
           spendingReasons[spendingStop?.code]??message;
         c.u("update jobs set state='held' where id=? and state='running'",id);c.u('update orch_runs set reason=? where id=?',explanation,id);
-      },{retryBusyCommit:responseSaveFailure!==null||activeRoute?.connection==='devin'});
+      },{patient:true}); // The conflict that caused the stop may still be there.
       unsavedResponseHolds.delete(id);
     }finally{runStops.delete(id);if(spec.normalPermissionId)cleanDisabledWorkspace(spec.projectId);}
   }
